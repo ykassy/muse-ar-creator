@@ -108,7 +108,7 @@ async function handle(request) {
     }
     const r = await reply({ heard, name: String(body.name || '').slice(0, 60), persona: String(body.persona || '').slice(0, 400), lang: body.lang === 'en' ? 'en' : 'ja', history: body.history });
     console.log('[TALK]', JSON.stringify({ at: new Date().toISOString(), asr: ASR_MODEL, asrMs, heardLen: heard.length, spark: SPARK_MODEL, effort: r.effort, action: r.action, usage: r.usage, ms: Date.now() - t0 }));
-    return json({ heard, reply: r.text, emotion: r.emotion, action: r.action, models: { asr: body.audio ? ASR_MODEL : null, spark: SPARK_MODEL, effort: r.effort }, usage: r.usage }, 200, origin);
+    return json({ heard, reply: r.text, emotion: r.emotion, action: r.action, models: { asr: body.audio ? ASR_MODEL : null, spark: SPARK_MODEL, effort: r.effort } }, 200, origin);
   } catch (e) {
     console.log('[TALK] error', JSON.stringify({ error: String(e?.message || e), ms: Date.now() - t0 }));
     return json({ error: 'talk failed' }, 502, origin);

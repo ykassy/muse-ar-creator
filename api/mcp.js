@@ -49,6 +49,19 @@ const readTok = (tok) => {
   if (!m || sign(m[1]) !== m[2]) return null;
   try { return JSON.parse(Buffer.from(m[1], 'base64url').toString()); } catch { return null; }
 };
+// Characters made before December 2026 carry what the models used (us) inside their saved state and
+// signed tokens. It is taken out where a state is read, so no link, card or new version repeats it.
+const dropUsage = (tok) => {
+  const p = readTok(tok);
+  if (!p || !('us' in p)) return tok || null;
+  const { us, ...rest } = p;
+  return packTok(us && rest.i ? { ...rest, um: 1 } : rest);
+};
+const cleanState = (c) => {
+  if (!c) return c;
+  const { us, ...rest } = c;
+  return { ...rest, ar: dropUsage(c.ar), c: dropUsage(c.c) };
+};
 // The card is a short signed pointer, because Muse has to write it back on every call: a card of
 // several KB is slow to copy and one wrong character loses the session. The state itself is saved
 // as write-once versions in the asset store, so any server instance can read it. An old card still
@@ -56,10 +69,10 @@ const readTok = (tok) => {
 // an older character. Long HC1 cards from earlier chats are still accepted.
 const stateName = (o, q) => `${String(o).toUpperCase()}-${String(q).padStart(4, '0')}`;
 const stateUrl = (o, q) => `${PLAY_JSON_BASE}code/${stateName(o, q)}.json?v=${Date.now()}`;
-const stateOf = (u) => ({ n: u.nickname, o: u.ownerId || null, a: u.agreed ? 1 : 0, t: u.theme || null, ar: u.arTok || null, c: u.certTok || null, us: u.usage || null, hu: u.hackarsUrl || null, hp: u.hackarsProjectId || null, ct: u.composedAt || 0, cq: u.composedSeq || 0, w: u.working || 0, h: u.held || null });
+const stateOf = (u) => ({ n: u.nickname, o: u.ownerId || null, a: u.agreed ? 1 : 0, t: u.theme || null, ar: u.arTok || null, c: u.certTok || null, hu: u.hackarsUrl || null, hp: u.hackarsProjectId || null, ct: u.composedAt || 0, cq: u.composedSeq || 0, w: u.working || 0, h: u.held || null });
 const longCard = (u) => `HC1.${packTok(stateOf(u))}`;
 const applyState = (u, c) => {
-  Object.assign(u, { agreed: !!c.a, theme: c.t, arTok: c.ar, arId: readTok(c.ar)?.i || null, certTok: c.c, usage: c.us, hackarsUrl: c.hu, hackarsProjectId: c.hp || null, composedAt: c.ct || 0, composedSeq: c.cq || 0, working: c.w || 0, held: c.h || null, seq: c.q });
+  Object.assign(u, { agreed: !!c.a, theme: c.t, arTok: c.ar, arId: readTok(c.ar)?.i || null, certTok: c.c, hackarsUrl: c.hu, hackarsProjectId: c.hp || null, composedAt: c.ct || 0, composedSeq: c.cq || 0, working: c.w || 0, held: c.h || null, seq: c.q });
   u.savedJson = JSON.stringify(stateOf(u));
 };
 async function saveVersion(o, q, json) {
@@ -120,7 +133,7 @@ async function readVersion(url) {
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(10_000) });
       if (r.status === 400 || r.status === 404) return null;   // the bucket answers 400 for a missing object
-      if (r.ok) return await r.json();
+      if (r.ok) return cleanState(await r.json());
       throw new Error(`state read http ${r.status}`);
     } catch (e) {
       if (k >= 2) throw e;
@@ -146,7 +159,7 @@ async function readCard(card) {
   const m = /^HC3\.([a-z0-9]{4,14})\.(\d{1,4})\.([A-Za-z0-9_-]{10})$/.exec(raw);
   if (m) return sign(`${m[1]}.${m[2]}`) === m[3] ? newestState(m[1], +m[2]) : null;
   const old = /^HC1\.([A-Za-z0-9_-]+\.[A-Za-z0-9_-]{10})$/.exec(raw);
-  return old ? readTok(old[1]) : null;
+  return old ? cleanState(readTok(old[1])) : null;
 }
 
 // ---- 状態：サーバーメモリ＋カードの2本立て（メモリが消えたらカードを正にする） ----
@@ -154,7 +167,7 @@ const users = new Map(); // ownerId -> session (a nickname alone never resumes a
 const imgs = new Map();  // imgId -> { buf: Buffer, type } | { remote: url }  (cache; durable copies live in asset-store)
 const keyOf = (nickname) => (nickname || 'guest').trim().toLowerCase() || 'guest';
 const mintOwnerId = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
-const freshUser = (nickname) => ({ nickname: keyOf(nickname), ownerId: null, agreed: false, theme: null, arTok: null, arId: null, certTok: null, usage: null, hackarsUrl: null, hackarsProjectId: null });
+const freshUser = (nickname) => ({ nickname: keyOf(nickname), ownerId: null, agreed: false, theme: null, arTok: null, arId: null, certTok: null, hackarsUrl: null, hackarsProjectId: null });
 const getU = async (nickname, card) => {
   let c;
   try { c = await readCard(card); }
@@ -173,7 +186,6 @@ const getU = async (nickname, card) => {
     if (c.ar && !u.arTok) { u.arTok = c.ar; const p = readTok(c.ar); if (p) u.arId = p.i; }
     if (u.arTok === c.ar) u.held = c.h || null;
     if (c.c && !u.certTok) u.certTok = c.c;
-    if (c.us && !u.usage) u.usage = c.us;
     // The link belongs to the character it was published for. An older card must
     // not hand a newer character the previous link.
     if (c.hu && !u.hackarsUrl && u.arTok === c.ar) u.hackarsUrl = c.hu;
@@ -214,7 +226,7 @@ const missedComposeReply = async (u) => {
     ? `This character was already finished, so nothing new was drawn (the last reply did not reach you). "${p.ti}"\n${p.tx}\nName: ${p.nm} / Personality: ${p.ps}\nSpell: ${spell.id}${hold}`
     : `このキャラはもうできていたので、新しくは描かなかったよ（前の返事が届かなかったみたい）。「${p.ti}」\n${p.tx}\nキャラ名：${p.nm}／性格：${p.ps}\n魔法：${spell.label}${holdJa}`;
   console.log('[AR] compose-resumed', JSON.stringify({ nickname: u.nickname, arId: u.arId }));
-  return { content: [{ type: 'text', text }], structuredContent: { resumed: true, preview: p.f?.neutral || null, glb: p.g || null, lang: p.lg, ownArt: p.oa, title: p.ti, text: p.tx, color: p.c, effect: p.e, characterName: p.nm, persona: p.ps, theme: p.th, usedModel: !!p.us, usage: p.us || null, selfCheck: p.sc || null, hasGlb: !!p.g, hasImage: !!p.im, card: await packCard(u) } };
+  return { content: [{ type: 'text', text }], structuredContent: { resumed: true, preview: p.f?.neutral || null, glb: p.g || null, lang: p.lg, ownArt: p.oa, title: p.ti, text: p.tx, color: p.c, effect: p.e, characterName: p.nm, persona: p.ps, theme: p.th, usedModel: !!p.um, selfCheck: p.sc || null, hasGlb: !!p.g, hasImage: !!p.im, card: await packCard(u) } };
 };
 const cardArg = z.string().max(20000).optional().describe('前のツールの structuredContent にある card（HC3. で始まる短い文字列）。1文字も変えずにそのまま入れる');
 // A compose can outlast a dropped call. These replies say what is still running, so Muse waits
@@ -704,23 +716,14 @@ function fallbackComp(theme) {
            action: 'hops happily in place with squash and stretch', ip: '?' };
 }
 
-// chat（prompt/completion_tokens）と image（input/output_tokens）で形が違う usage を共通形に寄せる
+// chat（prompt/completion_tokens）と image（input/output_tokens）で形が違う usage を共通形に寄せる。
+// Usage is for the server log only: no reply, card, link or page may carry it (tools/test_no_usage.mjs).
 const normUsage = (u) => {
   if (!u) return null;
   const inp = u.prompt_tokens ?? u.input_tokens ?? null;
   const out = u.completion_tokens ?? u.output_tokens ?? null;
   const total = u.total_tokens ?? (((inp ?? 0) + (out ?? 0)) || null);
   return { in: inp, out, total };
-};
-const usageTextEn = (label, usage) => {
-  const n = normUsage(usage);
-  return n ? `${label}: ${n.total ?? '?'} tokens (in ${n.in ?? '?'} / out ${n.out ?? '?'})` : `${label}: no token count`;
-};
-const usageText = (label, usage) => {
-  const n = normUsage(usage);
-  return n
-    ? `${label}: ${n.total ?? '?'} トークン（入力 ${n.in ?? '?'} / 出力 ${n.out ?? '?'}）`
-    : `${label}: トークン数なし`;
 };
 
 // ---- HTML ページ ----
@@ -1337,7 +1340,6 @@ h1{font-size:15px;letter-spacing:.35em;color:#d4af37;margin:0 0 6px}p{line-heigh
 <div class="title">${esc(p.ti)}</div><p class="theme">theme: ${esc(p.th)}</p>
 <p>この AR は Muse との会話から生まれ、<br>Meta Model API（Muse Spark / Muse Image）で<br>構成・生成されました。<br>HACKAR:S の中で、話しかけたり、ごはんをあげて<br>育てたり、一緒に遊べるキャラクターとして生き続けます。</p>
 <p style="font-size:12px;color:#9d968a">Born from a conversation with Muse, composed and generated with the Meta Model API (Muse Spark / Muse Image), and published to HACKAR:S — a living character you can talk to, feed, raise and play with.</p>
-${p.us ? `<div class="row">Meta Model API usage（実行証跡）<br>${p.us.s ? `muse-spark-1.3： ${p.us.s.total ?? '?'} トークン（入力 ${p.us.s.in ?? '?'} / 出力 ${p.us.s.out ?? '?'}）<br>` : ''}${p.us.i ? `muse-image-1.0： ${p.us.i.total ?? '?'} トークン（入力 ${p.us.i.in ?? '?'} / 出力 ${p.us.i.out ?? '?'}）<br>` : ''}${p.us.a ? `sam-3.1： 切り抜き（セグメンテーション）${p.us.a.calls ?? '?'} 回実行` : ''}</div>` : ''}
 ${p.ck ? `<div class="row">Muse Spark's self-check（自己チェックの証拠）<br>${p.ck.s1}/10 ${(p.ck.is || []).map(esc).join(', ')} → redrawn → ${p.ck.s2}/10${p.ck.fx ? `<br>Fix it asked for: ${esc(p.ck.fx)}` : ''}<div style="display:flex;gap:8px;margin-top:10px;justify-content:center"><img src="${esc(p.ck.b)}" alt="first drawing" style="width:46%;background:#8a8a8a;border-radius:8px"><img src="${esc(p.ck.a)}" alt="redrawn" style="width:46%;background:#8a8a8a;border-radius:8px"></div></div>` : ''}
 ${p.h ? `<div class="row">作品（HACKAR:S）<br><a href="${esc(p.h)}" style="color:#7ab8ff">${esc(p.h)}</a></div>` : ''}
 <div class="row">creator: ${esc(p.n)}<br>date: ${esc(p.d)}<br>MOSHI MOSHI — HACK IT INC.</div></div></body></html>`;
@@ -1360,7 +1362,7 @@ const VOICE = '合言葉は「もしもし」（Moshi Moshi）。ユーザーが
   + '案内役としてユーザーを迷わせないこと：テーマに迷っていたら例を3つ提案する。各ステップでは、次にできることを短い選択肢で提示して選んでもらう（考えさせるだけの質問で終わらせない）。公開できたら、制作証明を出すか、動きやエフェクトを変えた別バージョンを作るか、新しいテーマで作るかを提案する。'
   + '公開のあと：make_play でキャラが司会するクイズ・なぞとき・スタンプラリーを作れる。別のチャットでも、ユーザーが公開リンク（hackar-s.com/slam-ar/…）を渡したら ar に入れて呼べば作れる。来場者としてユーザーが参加コード（例 SUNNY-4821）を言ったら、play_rally で会話のままスタンプラリーを進める（答えはあなたにも伏せてあるので、正解を教えない）。'
   + 'publish_ar が needsConfirmation を返したら公開されていない。理由をユーザーに伝えて判断を聞く（不合格なら「このまま公開する／作り直す」、他の人のキャラや商標なら権利や許可があるか）。confirmed: true は本人が「公開する」と言ったときだけ入れる。'
-  + 'ツールが返した URL・タイトル・トークン数の要約は、中身を変えずに伝える。'
+  + 'ツールが返した URL・タイトル・要約は、中身を変えずに伝える。'
   + 'リンクの統一ルール：ユーザーが開く AR のリンクは hackar-s.com の URL だけ。ビューアの URL は内部プレビュー用で、成果物として渡さない。HACKAR:S への公開に失敗したときは、別の URL に差し替えず、失敗したこと自体をそのまま伝える。';
 
 // ---- 表情バリエーション: 元の絵のマスクで切り抜いた顔違いを asset-store に置く ----
@@ -1799,7 +1801,7 @@ function buildServer() {
 
   server.registerTool('compose_ar', {
     title: 'ARの中身を組み立てる',
-    description: 'テーマからARキャラ（名前・性格・見た目・魔法）をサーバー側の Meta モデルで組み立て、半立体の3Dモデル（厚み・影・感情の動きと表情付き）まで作る。公開後は HACKAR:S の中で「手で触れて、話せて、頼むと動く」キャラクターになる（つまんで運ぶ、声で話すと返事をする、頼んだ動きをする、手のひらで魔法）。テーマが決まったら呼ぶ。ユーザーが魔法を指定していなければ、呼ぶ前に短く聞いてもよい：魔法は「おまかせ」「雷」「炎」「氷の稲妻」「星の魔法陣」「光の柱」のどれか。聞き直しはしない（言われなければおまかせで呼ぶ）。返ってきた要約（キャラ名・性格・魔法・どのモデルが何トークン使ったか）をユーザーに伝え、公開するか聞くこと。成果物のURLは publish_ar が返す hackar-s.com のURLだけ（プレビューURLは出さない）。',
+    description: 'テーマからARキャラ（名前・性格・見た目・魔法）をサーバー側の Meta モデルで組み立て、半立体の3Dモデル（厚み・影・感情の動きと表情付き）まで作る。公開後は HACKAR:S の中で「手で触れて、話せて、頼むと動く」キャラクターになる（つまんで運ぶ、声で話すと返事をする、頼んだ動きをする、手のひらで魔法）。テーマが決まったら呼ぶ。ユーザーが魔法を指定していなければ、呼ぶ前に短く聞いてもよい：魔法は「おまかせ」「雷」「炎」「氷の稲妻」「星の魔法陣」「光の柱」のどれか。聞き直しはしない（言われなければおまかせで呼ぶ）。返ってきた要約（キャラ名・性格・魔法）をユーザーに伝え、公開するか聞くこと。成果物のURLは publish_ar が返す hackar-s.com のURLだけ（プレビューURLは出さない）。',
     inputSchema: {
       nickname: nickArg,
       theme: z.string().optional().describe('テーマ（一言）。前に start_create で受け取っていれば省略可'),
@@ -1941,29 +1943,28 @@ function buildServer() {
       }
 
       const usage = (sparkUsage || imageUsage || samUsage) ? { s: normUsage(sparkUsage), i: normUsage(imageUsage), ...(samUsage ? { a: samUsage } : {}), ...(checkUsage ? { k: normUsage(checkUsage) } : {}) } : null;
-      u.usage = usage;
       const ck = proofJob ? await proofJob : null;
       const arId = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0');
       const ownArtNote = ownPicture ? (own ? { exact: true, sheet: own.sheet, read: own.read, ownBack: !!own.back } : { exact: false }) : undefined;
-      const arTok = packTok({ rq: [effect || 'auto', talkLang || '', pictureId(ownPicture)], oa: ownArtNote, ck: ck || undefined, sc: check ? { ok: check.ok, score: check.score, issues: (check.issues || []).slice(0, 3), redrawn, before: check.before ? { score: check.before.score } : null } : undefined, i: arId, ti: comp.title, tx: comp.text, c: comp.color, e: comp.effect, th, im: imgId, us: usage, bg: 'transparent', mo: 'bounce', ac: action || undefined, g: glbUrl || undefined, asp: glbAspect || undefined, f: Object.keys(faces).length ? faces : undefined, nm: comp.name, ps: comp.persona, lg: talkLang || langOf(th) });
+      const arTok = packTok({ rq: [effect || 'auto', talkLang || '', pictureId(ownPicture)], oa: ownArtNote, ck: ck || undefined, sc: check ? { ok: check.ok, score: check.score, issues: (check.issues || []).slice(0, 3), redrawn, before: check.before ? { score: check.before.score } : null } : undefined, i: arId, ti: comp.title, tx: comp.text, c: comp.color, e: comp.effect, th, im: imgId, um: usedModel ? 1 : undefined, bg: 'transparent', mo: 'bounce', ac: action || undefined, g: glbUrl || undefined, asp: glbAspect || undefined, f: Object.keys(faces).length ? faces : undefined, nm: comp.name, ps: comp.persona, lg: talkLang || langOf(th) });
       u.arTok = arTok; u.arId = arId; u.certTok = null; u.composedAt = Date.now(); u.composedSeq = (u.seq || 0) + 1; u.held = (check && !check.ok) || comp.ip || ownPicture ? { s: check && !check.ok ? check.score : null, i: check && !check.ok ? (check.issues || []).slice(0, 3) : [], r: comp.ip || (ownPicture ? ((talkLang || langOf(th)) === 'en' ? 'the picture you uploaded' : 'アップロードした絵') : null) } : null; releaseWork(u);
       u.hackarsUrl = null; u.hackarsProjectId = null; u.playUrl = null; // a new character needs its own project, not the last one's link
       const spell = spellOf(comp.effect);
       const summary = usedModel
-        ? `Muse Spark が構成しました（${usageText('Spark', sparkUsage)}${imgId ? `／素材画像は Muse Image で生成（${usageText('Image', imageUsage)}）` : ''}${samUsage ? (samUsage.kept ? '／切り抜きは SAM 3.1' : '／切り抜きは SAM 3.1 で確認') : ''}${check ? `／仕上がりは Muse Spark が目で確認（${redrawn ? `${check.before.score}点で不合格→描き直して${check.score}点` : `${check.score}点${check.ok ? 'で合格' : '・時間内に直せず'}`}、${usageText('Spark', checkUsage)}）` : ''}）`
+        ? `Muse Spark が構成しました${imgId ? '／素材画像は Muse Image で生成' : ''}${samUsage ? (samUsage.kept ? '／切り抜きは SAM 3.1' : '／切り抜きは SAM 3.1 で確認') : ''}${check ? `／仕上がりは Muse Spark が目で確認（${redrawn ? `${check.before.score}点で不合格→描き直して${check.score}点` : `${check.score}点${check.ok ? 'で合格' : '・時間内に直せず'}`}）` : ''}`
         : 'テンプレート構成で組み立てました（モデル未使用）';
       const en = (talkLang || langOf(th)) === 'en';
       const summaryEn = usedModel
-        ? `Composed by Muse Spark (${usageTextEn('Spark', sparkUsage)}${imgId ? `; artwork by Muse Image (${usageTextEn('Image', imageUsage)})` : ''}${samUsage ? (samUsage.kept ? '; cut out by SAM 3.1' : '; cut-out checked by SAM 3.1') : ''}${check ? `; Muse Spark checked the result with vision (${redrawn ? `${check.before.score}/10 failed → redrawn → ${check.score}/10` : `${check.score}/10${check.ok ? ', passed' : ', could not fix in time'}`}; ${usageTextEn('Spark', checkUsage)})` : ''})`
+        ? `Composed by Muse Spark${imgId ? '; artwork by Muse Image' : ''}${samUsage ? (samUsage.kept ? '; cut out by SAM 3.1' : '; cut-out checked by SAM 3.1') : ''}${check ? `; Muse Spark checked the result with vision (${redrawn ? `${check.before.score}/10 failed → redrawn → ${check.score}/10` : `${check.score}/10${check.ok ? ', passed' : ', could not fix in time'}`})` : ''}`
         : 'Built from the template (no model used)';
       const held = check && !check.ok;
       const heldIssues = held ? (check.issues || []).slice(0, 3).join(', ') : '';
       const textEn = `Done! "${comp.title}"\n${comp.text}\nName: ${comp.name} / Personality: ${comp.persona}\nSpell: ${spell.id} / Base color: ${comp.color}\n${glbUrl ? `A semi-3D model with thickness and a shadow (hops, talks, can be picked up${Object.keys(faces).length ? `, ${Object.keys(faces).length} expressions` : ''}).` : 'The 3D model is not ready yet (it will be rebuilt when publishing).'}\n${summaryEn}${notes.length ? `\nHeads-up: ${notes.length} step(s) fell back during the build, so this one may be simpler than usual.` : ''}\n\n${comp.ip ? `${comp.ip === '?' ? 'Muse Spark could not say whether this uses someone else\'s IP.' : `This uses ${comp.ip}, which may belong to someone else.`} Do not publish yet: ask the user whether they own it or have permission. publish_ar refuses it until they say so (confirmed: true).` : held ? `Muse Spark did not pass this drawing (${check.score}/10${heldIssues ? `: ${heldIssues}` : ''}). Do not publish yet: tell the user and ask whether to publish it anyway or make a new one. publish_ar refuses this drawing until the user agrees (confirmed: true).` : 'Publish it? (You get a hackar-s.com link.) Want a different spell? Just say so.'}`;
       const text = `できたよ！「${comp.title}」\n${comp.text}\nキャラ名：${comp.name}／性格：${comp.persona}\n魔法：${spell.label}／基調色：${comp.color}\n${glbUrl ? `厚みと影のある半立体モデル（跳ねる・話す・つまめる動き付き${Object.keys(faces).length ? `、表情${Object.keys(faces).length}種` : ''}）で組み立てたよ。` : '3Dモデルはまだできていないよ（公開のときにもう一度組み立てるね）。'}\n${summary}${notes.length ? `\n（${notes.join('／')}）` : ''}\n\n${comp.ip ? `${comp.ip === '?' ? 'Muse Spark は、他の人の IP を使っているかどうかを確かめられなかったよ。' : `これは${comp.ip}を使っていて、他の人のものかもしれないよ。`}まだ公開しないで、本人が権利を持っているか、許可を得ているかを聞いてね。そう言われるまで publish_ar は公開を断るよ（confirmed: true）。` : held ? `Muse Spark の自己チェックは不合格のまま（${check.score}/10${heldIssues ? `：${heldIssues}` : ''}）。まだ公開しないで、このまま公開するか作り直すかをユーザーに聞いて。` : 'このまま公開する？（公開すると hackar-s.com のURLが発行されるよ）魔法を変えたくなったら、言ってくれたらすぐ作り直すよ。'}`;
-      console.log('[AR] composed', JSON.stringify({ nickname: u.nickname, theme: th, arId, usedModel, effect: comp.effect, glb: !!glbUrl, faces: Object.keys(faces) }));
+      console.log('[AR] composed', JSON.stringify({ nickname: u.nickname, theme: th, arId, usedModel, effect: comp.effect, glb: !!glbUrl, faces: Object.keys(faces), usage }));
       return {
         content: [{ type: 'text', text: en ? textEn : text }],
-        structuredContent: { selfCheckProof: ck || undefined, preview: faces.neutral || null, glb: glbUrl || null, lang: talkLang || langOf(th), ownArt: ownArtNote, title: comp.title, text: comp.text, color: comp.color, effect: comp.effect, characterName: comp.name, persona: comp.persona, theme: th, usedModel, sparkUsage, imageUsage, usage, hasImage: !!imgId, hasGlb: !!glbUrl, action, selfCheck: check ? { ok: check.ok, score: check.score, issues: check.issues, redrawn, before: check.before || null } : null, card: await packCard(u) },
+        structuredContent: { selfCheckProof: ck || undefined, preview: faces.neutral || null, glb: glbUrl || null, lang: talkLang || langOf(th), ownArt: ownArtNote, title: comp.title, text: comp.text, color: comp.color, effect: comp.effect, characterName: comp.name, persona: comp.persona, theme: th, usedModel, hasImage: !!imgId, hasGlb: !!glbUrl, action, selfCheck: check ? { ok: check.ok, score: check.score, issues: check.issues, redrawn, before: check.before || null } : null, card: await packCard(u) },
       };
     } catch (e) {
       releaseWork(u); await packCard(u).catch(() => {});
@@ -2061,7 +2062,7 @@ function buildServer() {
     const p = readTok(u.arTok) || {};
     const ef = effect || p.e || 'lightning';
     const arId = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0');
-    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, us: p.us, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, nm: p.nm, ps: p.ps, lg: p.lg });
+    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, um: p.um, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, nm: p.nm, ps: p.ps, lg: p.lg });
     u.arTok = arTok; u.arId = arId; u.hackarsUrl = null; u.hackarsProjectId = null; u.certTok = null; u.composedAt = Date.now();
     const text = `変えたよ！魔法：${spellOf(ef).label}\nこのまま publish_ar で新しい公開リンクを出すね。`;
     return { content: [{ type: 'text', text }], structuredContent: { title: p.ti, effect: ef, card: await packCard(u) } };
@@ -2078,7 +2079,7 @@ function buildServer() {
     if (!u.arTok) return { content: [{ type: 'text', text: 'まだARができてないみたい。先に AR を作ってね。' }], structuredContent: { needsCompose: true, card: await packCard(u) } };
     const p = readTok(u.arTok) || {};
     const again = !!u.certTok;
-    if (!again) u.certTok = packTok({ n: u.nickname, ti: p.ti || 'My AR', th: p.th || u.theme || '', d: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' }), us: p.us || u.usage || null, h: u.hackarsUrl || null, ck: p.ck || undefined });
+    if (!again) u.certTok = packTok({ n: u.nickname, ti: p.ti || 'My AR', th: p.th || u.theme || '', d: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' }), h: u.hackarsUrl || null, ck: p.ck || undefined });
     const url = `${BASE}/c/${u.certTok}`;
     console.log('[AR] certificate', JSON.stringify({ nickname: u.nickname, again }));
     return {
@@ -2137,9 +2138,9 @@ function buildServer() {
       console.log('[AR] play-made', JSON.stringify({ nickname: u.nickname, id, kinds: want, quiz: quiz.length, riddle: riddle.length, spots: spotsOut.length, usage: gen.usage }));
       const names = { quiz: `クイズ${quiz.length}問`, riddle: `なぞとき${riddle.length}つ`, rally: `スタンプラリー${spotsOut.length}か所` };
       const namesEn = { quiz: `a ${quiz.length}-question quiz`, riddle: `${riddle.length} riddles`, rally: `a ${spotsOut.length}-spot stamp rally` };
-      const textEn = `Done! "${data.title}"\n${p.nm} hosts ${want.map((k) => namesEn[k]).join(', ')}. Clear everything to meet ${p.nm} in AR.\nPlay page:\n${playUrl}\n${code ? `Join code for visitors: ${code}\nAt the venue, visitors just tell Muse "Join ${code}" and play the stamp rally by talking — no app, no QR needed.\n` : ''}${want.includes('rally') ? `QR sheet for the stamp rally (optional, for people without Muse):\n${playUrl}?print=1\n` : ''}\nWritten by Muse Spark (${usageTextEn('Spark', gen.usage)})`;
-      const text = `できたよ！「${data.title}」\n${want.map((k) => names[k]).join('・')}で、${p.nm}が司会をするよ。ぜんぶクリアすると、${p.nm}に AR で会えるよ。\n遊ぶページ：\n${playUrl}\n${code ? `来場者の参加コード：${code}\n会場では Muse に「${code} に参加」と話すだけで、話しながらスタンプラリーを進められるよ（アプリもQRもいらない）。\n` : ''}${want.includes('rally') ? `スタンプラリーのQRシート（Muse を使わない人向け・任意）：\n${playUrl}?print=1\n` : ''}\nMuse Spark が作りました（${usageText('Spark', gen.usage)}）`;
-      return { content: [{ type: 'text', text: lang === 'en' ? textEn : text }], structuredContent: { url: playUrl, joinCode: code, qrSheet: want.includes('rally') ? `${playUrl}?print=1` : null, kinds: want, sparkUsage: gen.usage, card: await packCard(u) } };
+      const textEn = `Done! "${data.title}"\n${p.nm} hosts ${want.map((k) => namesEn[k]).join(', ')}. Clear everything to meet ${p.nm} in AR.\nPlay page:\n${playUrl}\n${code ? `Join code for visitors: ${code}\nAt the venue, visitors just tell Muse "Join ${code}" and play the stamp rally by talking — no app, no QR needed.\n` : ''}${want.includes('rally') ? `QR sheet for the stamp rally (optional, for people without Muse):\n${playUrl}?print=1\n` : ''}\nWritten by Muse Spark`;
+      const text = `できたよ！「${data.title}」\n${want.map((k) => names[k]).join('・')}で、${p.nm}が司会をするよ。ぜんぶクリアすると、${p.nm}に AR で会えるよ。\n遊ぶページ：\n${playUrl}\n${code ? `来場者の参加コード：${code}\n会場では Muse に「${code} に参加」と話すだけで、話しながらスタンプラリーを進められるよ（アプリもQRもいらない）。\n` : ''}${want.includes('rally') ? `スタンプラリーのQRシート（Muse を使わない人向け・任意）：\n${playUrl}?print=1\n` : ''}\nMuse Spark が作りました`;
+      return { content: [{ type: 'text', text: lang === 'en' ? textEn : text }], structuredContent: { url: playUrl, joinCode: code, qrSheet: want.includes('rally') ? `${playUrl}?print=1` : null, kinds: want, card: await packCard(u) } };
     } catch (e) {
       console.log('[AR] play-failed', JSON.stringify({ error: String(e?.message || e) }));
       return { content: [{ type: 'text', text: '遊びを作るのに失敗しちゃった。もう一度「遊びを作って」と言ってね。' }], structuredContent: { failed: true, card: await packCard(u) } };

@@ -164,7 +164,7 @@ const T = ja ? {
   ownGuess: 'Spark が三面図を読めなかったので、左の図を正面、右の図を背中にした。回して確かめてください',
   noModel: '今回はモデルを作れませんでした。もう一度試すか、ギャラリーの40体をどうぞ：/gallery',
   full: 'いま混み合っています。少しあとで試すか、待たずに触れるギャラリーの40体をどうぞ：/gallery', busy: 'まだ作っています…', fail: '止まってしまいました。もう一度押してください。', pubFail: '公開に失敗しました。もう一度押してください。',
-  foot: '作るたびに有料の API を少し使うので、回数の上限があります。作ったキャラの権利の確認はしていません。HACK IT INC. が Meta Global AI Developer Hackathon のために作りました。',
+  foot: '作れる回数には上限があります。作ったキャラの権利の確認はしていません。HACK IT INC. が Meta Global AI Developer Hackathon のために作りました。',
 } : {
   h1: 'Make a character right here',
   lead: 'One theme in, and a character comes out that turns in 3D on this page, answers when you talk to it, and stands on your floor in AR. No Muse, no app: this page calls the same connector Muse calls. It takes 1–2 minutes.',
@@ -201,7 +201,7 @@ const T = ja ? {
   ownGuess: 'Spark could not read the sheet, so the left view is the front and the right view the back. Turn it to check',
   noModel: 'The model could not be finished this time. Try again, or turn the 40 in the gallery: /gallery',
   full: 'Too many people are making characters right now. Try again in a while, or turn the 40 in the gallery with no wait: /gallery', busy: 'Still making it…', fail: 'That stopped. Press the button again.', pubFail: 'Publishing failed. Press the button again.',
-  foot: 'Each character uses a little paid API credit, so there are rate limits. Rights are not checked. Built by HACK IT INC. for the Meta Global AI Developer Hackathon.',
+  foot: 'There are rate limits. Rights are not checked. Built by HACK IT INC. for the Meta Global AI Developer Hackathon.',
 };
 const $ = (id) => document.getElementById(id);
 document.documentElement.lang = ja ? 'ja' : 'en';
@@ -326,11 +326,9 @@ function showMade(s) {
   }
   const c = s.selfCheck;
   const check = !c ? '' : c.redrawn && c.before ? T.redrawn(c.before.score, c.score) : T.checked(c.score);
-  const u = s.usage || {};
-  const used = [u.s && `Muse Spark ${u.s.total} tokens`, u.i && `Muse Image ${u.i.total} tokens`, u.a && 'SAM 3.1'].filter(Boolean).join(', ');
   const o = s.ownArt;
   const own = !o ? '' : !o.exact ? T.ownEdit : !o.sheet ? T.ownFront : !o.read ? T.ownGuess : o.ownBack ? T.ownBoth : T.ownNoBack;
-  $('facts').textContent = [own, check, `${T.spell}: ${T.spells[['auto', 'lightning', 'fire', 'frozen-lightning', 'starfall', 'light'].indexOf(s.effect)] || s.effect}`, used].filter(Boolean).join(' / ');
+  $('facts').textContent = [own, check, `${T.spell}: ${T.spells[['auto', 'lightning', 'fire', 'frozen-lightning', 'starfall', 'light'].indexOf(s.effect)] || s.effect}`].filter(Boolean).join(' / ');
   $('made').hidden = false;
 }
 
