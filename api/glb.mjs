@@ -572,9 +572,9 @@ export function rigBinds({ acc, f32 }, H) {
   for (const jy of [0, 0.50 * H, 0.64 * H]) ibm.push(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -jy, 0, 1);
   return acc(f32(ibm), 'MAT4', 5126, 3);
 }
-// `foot` is how far a deep model's base reaches forward: leaning raises it by that much, so the toes
-// stay on the floor instead of going through it. A semi-3D one is thin enough to need none.
-export function clipAnimations({ acc, f32 }, H, foot = 0) {
+// A semi-3D character is thin, so it can lean over the line it stands on. A deep one would go through
+// the floor: `lift` says how far to raise it for a lean and a squash, and `bow` makes the lean smaller.
+export function clipAnimations({ acc, f32 }, H, lift = null, bow = 1) {
   const animations = [];
   for (const [clipName, clip] of Object.entries(makeClips())) {
     const frames = Math.floor(clip.dur * FPS) + 1;
@@ -582,9 +582,10 @@ export function clipAnimations({ acc, f32 }, H, foot = 0) {
     for (let f = 0; f < frames; f++) {
       const t = f / FPS, v = sampleKeys(clip.keys, t);
       times.push(t);
-      rigT.push(v.posX * H, v.posZ * H + foot * Math.max(0, Math.sin((v.rotX - 90) * Math.PI / 180)) / Math.sqrt(v.feet), 0);
+      const lean = (v.rotX - 90) * bow;
+      rigT.push(v.posX * H, v.posZ * H + (lift && lean > 0 ? lift(lean * Math.PI / 180, v.feet) : 0), 0);
       const qYaw = quatAxisAngle(0, 1, 0, v.rotZ);
-      const qPitch = quatAxisAngle(1, 0, 0, v.rotX - 90);
+      const qPitch = quatAxisAngle(1, 0, 0, lean);
       rigR.push(...quatMul(qYaw, qPitch));
       for (const [arr, sy] of [[legsS, v.feet], [bellyS, v.belly], [headS, v.head]]) {
         const sx = 1 / Math.sqrt(sy); arr.push(sx, sy, sx);
@@ -639,6 +640,7 @@ export function glbWriter() {
     accessors.push(a); return accessors.length - 1;
   };
   const finish = (gltf) => {
+    addBuf(Buffer.alloc(0));   // pads the end: the length of a chunk is a multiple of 4
     const jsonBuf = Buffer.from(JSON.stringify({ ...gltf, buffers: [{ byteLength: binLen }] }), 'utf-8');
     const jsonPad = (4 - (jsonBuf.length % 4)) % 4;
     const head = Buffer.alloc(12 + 8);

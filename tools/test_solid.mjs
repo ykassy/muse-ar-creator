@@ -85,7 +85,7 @@ const encodePng = (w, h, px) => png(w, h, (x, y) => px.subarray((y * w + x) * 4,
 
 // ---- the tool ----
 const store = new Map(), made = [], pages = { art: [], publish: [] };
-let task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' }, credits_consumed: 7310001 }, refuse = null, storeDown = false, glbs = 0, model = () => new Response(serviceModel()), lost = false, atStart = null, atSave = null, atRead = null;
+let task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' }, credits_consumed: 7310001 }, refuse = null, storeDown = false, glbs = 0, model = () => new Response(serviceModel()), lost = false, atStart = null, atSave = null, atRead = null, atWait = null;
 const chat = (o) => Response.json({ choices: [{ message: { content: JSON.stringify(o) } }], usage: {} });
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
@@ -93,6 +93,7 @@ globalThis.fetch = async (url, init = {}) => {
     assert.equal(init.headers.authorization, 'Bearer tsk_test');
     if (init.method === 'POST') { if (refuse) return Response.json(refuse.body, { status: refuse.status }); const b = JSON.parse(init.body); made.push(b); await atStart?.(); if (lost) throw new Error('connection reset'); return Response.json({ code: 0, data: { task_id: `task-${made.length}` } }); }
     const n = u.split('/').pop();
+    await atWait?.();
     // By the time anybody waits for a model its number is saved, so a call cut off here does not pay twice.
     assert.ok([...store.values()].some((v) => (v.match(/eyJ[\w-]+/g) || []).some((b) => Buffer.from(b, 'base64url').toString().includes(`"so":"${n}"`))), 'the number is not saved yet');
     return Response.json({ code: 0, data: { task_id: n, ...task } });
@@ -101,7 +102,8 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.includes('/api/asset-store')) {
     const { name, base64, kind } = JSON.parse(init.body);
     if (storeDown && kind === 'glb') return new Response('{}', { status: 500 });
-    await atSave?.(name, base64);
+    const instead = await atSave?.(name, base64);
+    if (instead) return instead;
     const key = name || `11111111-1111-4111-8111-${String(store.size).padStart(12, '0')}`;
     if (store.has(key)) { if (atSave) await nap(60); return new Response('{}', { status: 409 }); }
     store.set(key, Buffer.from(base64, 'base64').toString(kind === 'json' ? 'utf8' : 'latin1'));
@@ -112,8 +114,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.endsWith('/images/generations') || u.endsWith('/images/edits')) return Response.json({ data: [{ b64_json: drawing }], usage: {} });
   if (u.endsWith('/chat/completions')) return init.body.includes('image_url') ? chat({ ok: true, score: 9, issues: [], fix: '' }) : chat({ title: 'Lantern', text: 'A light', color: '#ffaa00', effect: 'fire', name: 'Lumi', persona: 'Warm.', ip: '', action: 'hops' });
   const m = /(?:code\/|ar-creator\/)([A-Z0-9]+-\d{4}|[0-9a-f-]{36})\.json/.exec(u);
-  if (m) await atRead?.();
-  if (m) return store.has(m[1]) ? new Response(store.get(m[1])) : new Response('{}', { status: 400 });
+  if (m) { const now = store.get(m[1]); await atRead?.(); return now ? new Response(now) : new Response('{}', { status: 400 }); }
   return new Response('{}', { status: 404 });
 };
 const nap = (ms) => new Promise((r) => realTimeout(r, ms));
@@ -275,6 +276,74 @@ assert.equal(made.length, n);
 await call('publish_ar', { card: late.card });
 assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'), 'the new spell was lost');
 
+// The same, but the change of spell is saved after the order: the order and the new spell both stay.
+const slow8 = await compose('slow8');
+let ordered;
+const order = new Promise((r) => { ordered = r; });
+slip = { saved: false };
+atSave = async (name, b64) => { const t = name && Buffer.from(b64, 'base64').toString(); if (t && !slip.saved) { slip.saved = true; await order; } else if (t?.includes('"so"') || /eyJ/.test(t || '') && (t.match(/eyJ[\w-]+/g) || []).some((b) => Buffer.from(b, 'base64url').toString().includes('"so":'))) realTimeout(ordered, 5); };
+const remixing = other.call('remix_ar', { card: slow8.card, effect: 'light' });
+await nap(20);
+task = { status: 'running' };
+assert.equal((await call('make_solid', { card: slow8.card, passphrase })).stillMaking, true);
+await remixing;
+atSave = null;
+const m = made.length;
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+const kept = await (await client('../api/mcp.js?third')).call('make_solid', { card: slow8.card, passphrase });
+assert.equal(kept.solid, true);
+assert.equal(made.length, m, 'the order was lost');
+await call('publish_ar', { card: kept.card });
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'), 'the new spell was lost');
+
+// The server stops right after the order goes out. Whoever comes next is asked, not charged.
+const dead = await compose('dead');
+atStart = () => new Promise(() => {});
+call('make_solid', { card: dead.card, passphrase });
+await nap(150);
+atStart = null;
+const orders = made.length;
+assert.equal((await other.call('make_solid', { card: dead.card, passphrase })).composing, true);
+ahead += 180_000;
+assert.equal((await other.call('make_solid', { card: dead.card, passphrase })).askBeforeAgain, true);
+assert.equal(made.length, orders);
+// The instance itself is free again as well.
+assert.equal((await call('make_solid', { card: dead.card, passphrase })).askBeforeAgain, true);
+
+// Nothing is ordered when "being ordered" cannot be saved.
+ahead += 86_400_000;
+const down = await compose('down');
+let saves = 0;
+atSave = async (name, b64) => (name && !Buffer.from(b64, 'base64').toString().includes('solid model') && ++saves > 1 ? new Response('{}', { status: 500 }) : null);
+await call('make_solid', { card: down.card, passphrase });
+atSave = null;
+assert.equal(made.length, orders);
+
+// Two at once on an instance that does not know the character yet, and the second one's save fails once.
+ahead += 86_400_000;
+const twins = await compose('twins'), fresh = await client('../api/mcp.js?fresh');
+let nth = 0;
+atRead = async () => nap(100);
+atSave = async (name) => { await nap(100); return name && ++nth === 2 ? new Response('{}', { status: 429 }) : null; };
+atStart = async () => nap(1500);
+const pair = await Promise.all([0, 50].map((ms) => nap(ms).then(() => fresh.call('make_solid', { card: twins.card, passphrase }))));
+atRead = atSave = atStart = null;
+assert.deepEqual(pair.map((r) => !!r.solid).sort(), [false, true]);
+assert.equal(made.length, orders + 1);
+
+// A certificate asked for at the same moment does not hide that the model is being made. The next
+// theme told to another instance copies that mark, and still the finished model can be published at once.
+const cert = await compose('cert'), fresh2 = await client('../api/mcp.js?fresh2');
+atRead = atSave = async () => nap(40);
+let early;
+atStart = async () => { await nap(600); early = await other.call('publish_ar', { card: cert.card }); };
+atWait = async () => { atWait = null; await other.call('start_create', { card: cert.card, theme: 'a brass bell', agreed: true }); };
+const [stood] = await Promise.all([fresh2.call('make_solid', { card: cert.card, passphrase }), nap(60).then(() => fresh2.call('issue_certificate', { card: cert.card }))]);
+atRead = atSave = atStart = null;
+assert.equal(early.composing, true, 'published while it was being made');
+assert.equal(stood.solid, true);
+assert.ok((await other.call('publish_ar', { card: stood.card })).url);
+
 // An order the service gave up on, asked about by two calls without the passphrase: no new order.
 const nine = await compose('nine');
 task = { status: 'running' };
@@ -304,3 +373,4 @@ assert.equal((await stranger.call('make_solid', { card: ten.card, passphrase }))
 assert.ok(!log.some((l) => /open sesame|tsk_test/.test(l)), 'neither the passphrase nor the key is logged');
 
 print('solid checks passed');
+process.exit(0);   // the call on the stopped server never ends

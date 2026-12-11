@@ -125,11 +125,19 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
   // stands on the floor, centred, as tall as a semi-3D character
   const wide = Math.max(hi[0] - lo[0], hi[2] - lo[2]);
   const s = Math.min(FIG_H / tall, MAX_WIDTH / wide), H = tall * s, cx = (lo[0] + hi[0]) / 2, cz = (lo[2] + hi[2]) / 2;
-  let foot = 0;   // the part of the base that would go through the floor in the deepest lean (14 degrees, squashed)
   for (const { pos } of parts) for (let k = 0; k < pos.length; k += 3) {
     pos[k] = (pos[k] - cx) * s; pos[k + 1] = (pos[k + 1] - lo[1]) * s; pos[k + 2] = (pos[k + 2] - cz) * s;
-    foot = Math.max(foot, pos[k + 2] - 2.8 * pos[k + 1]);
   }
+
+  // leaning forward, the lowest point stays on the floor; the longer the model, the smaller the lean,
+  // or its tail would go up in the air
+  const bow = Math.min(1, 0.45 / ((hi[2] - lo[2]) * s));
+  const lift = (lean, feet) => {
+    const ahead = Math.sin(lean) / Math.sqrt(feet), up = Math.cos(lean) * feet;
+    let most = -Infinity;
+    for (const { pos } of parts) for (let k = 0; k < pos.length; k += 3) most = Math.max(most, pos[k + 2] * ahead - pos[k + 1] * up);
+    return most;
+  };
 
   const images = (src.images || []).map((im) => {
     const v = src.bufferViews[im.bufferView];
@@ -170,7 +178,7 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
     const floor = acc(f32([-sx, 0.003, -sz, sx, 0.003, -sz, sx, 0.003, sz, -sx, 0.003, sz]), 'VEC3', 5126, 4, [-sx, 0.003, -sz], [sx, 0.003, sz]);
     const up = acc(f32([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 'VEC3', 5126, 4), corners = acc(f32([0, 0, 1, 0, 1, 1, 0, 1]), 'VEC2', 5126, 4);
     const square = acc(u32([0, 2, 1, 0, 3, 2]), 'SCALAR', 5125, 6);
-    const inverseBindMatrices = rigBinds(w, H), animations = clipAnimations(w, H, foot);
+    const inverseBindMatrices = rigBinds(w, H), animations = clipAnimations(w, H, lift, bow);
     const outImages = [...pics, { mimeType: 'image/png', data: blobShadowPng(encodePng) }].map((im) => { bufferViews.push(addBuf(im.data)); return { mimeType: im.mimeType, bufferView: bufferViews.length - 1 }; });
     const textures = [...(src.textures || []), { source: pics.length }], materials = [...(src.materials || []).map((m, i) => ({ ...m, name: `solid_${i}` })), {
       name: 'BlobShadow', pbrMetallicRoughness: { baseColorTexture: { index: textures.length - 1 }, baseColorFactor: [0, 0, 0, 1], roughnessFactor: 1, metallicFactor: 0 }, alphaMode: 'BLEND', doubleSided: true }];
