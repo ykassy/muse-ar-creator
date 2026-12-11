@@ -143,7 +143,11 @@ const { tools, call } = await client('../api/mcp.js?on');
 assert.ok((await tools()).includes('make_solid'));
 
 const passphrase = 'open sesame';
-const compose = async (nickname) => call('compose_ar', { nickname, card: (await call('start_create', { nickname, theme: 'a small lantern', agreed: true })).card });
+const compose = async (nickname) => {
+  const made = await call('compose_ar', { nickname, card: (await call('start_create', { nickname, theme: 'a small lantern', agreed: true })).card });
+  ahead += 1000;   // nobody asks for a change within the same millisecond
+  return made;
+};
 
 // Only with the passphrase, and the semi-3D character is untouched without it.
 const one = await compose('one');
@@ -472,6 +476,107 @@ atSave = async () => nap(60);
 const [, pub5] = await Promise.all([call('issue_certificate', { card: p5.card }), nap(20).then(() => call('publish_ar', { card: p5.card }))]);
 atSave = null;
 assert.ok(pub5.url);
+
+// A newer card that arrives while this server is still saving an older state: the newer one counts.
+// It waits for that save, or says "in a moment" when it takes too long. The old link never comes back.
+const p6 = await compose('p6'), fresh6 = await client('../api/mcp.js?fresh6');
+const pub6 = await call('publish_ar', { card: p6.card });
+g = gate(); reached = gate();
+atSave = firstSave(async () => { reached.open(); await g.wait; });
+const cert6 = fresh6.call('issue_certificate', { card: pub6.card });
+await reached.wait;
+const remix6 = await call('remix_ar', { card: pub6.card, effect: 'light' });
+assert.equal((await fresh6.call('publish_ar', { card: remix6.card })).retryLater, true);
+const late6 = fresh6.call('publish_ar', { card: remix6.card });
+await nap(20);
+g.open();
+assert.notEqual((await late6).url, pub6.url);
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'));
+await cert6;
+atSave = null;
+
+// The claim was saved and its answer is late. Another call on the same server reads that claim
+// meanwhile: the job is still ours, so it goes on, once.
+const p7 = await compose('p7');
+g = gate(); reached = gate(); count = pages.publish.length;
+atSaved = firstSave(async () => { reached.open(); await g.wait; return turnedAway(); });
+const pub7 = call('publish_ar', { card: p7.card });
+await reached.wait;
+await call('issue_certificate', { card: p7.card });
+g.open();
+assert.ok((await pub7).url);
+atSaved = null;
+assert.equal(pages.publish.length, count + 1);
+
+// Two publishes at once on one server. The second looks for newer versions so slowly that the first is
+// done by then: what it saw does not put back the state before the publish.
+const p8 = await compose('p8');
+g = gate(); reached = gate(); count = pages.publish.length;
+let claims = 0, looks = 0;
+atSave = async (name) => { if (name) claims++; };
+atRead = async () => { if (claims > 1 && ++looks > 1) { reached.open(); await g.wait; } };
+atSaved = firstSave(async () => { await reached.wait; });   // the first hears that it has the job after the second has started to look
+const both8 = [call('publish_ar', { card: p8.card }), call('publish_ar', { card: p8.card })];
+const first8 = await Promise.race(both8);
+g.open();
+const all8 = await Promise.all(both8);
+atSave = atSaved = atRead = null;
+assert.deepEqual(all8.map((r) => r.url), [first8.url, first8.url]);
+assert.equal(pages.publish.length, count + 1);
+
+// The claim is saved on the last but one try and only its answer is lost: the last try finds it.
+const p10 = await compose('p10');
+let tries = 0;
+atSave = async (name) => (name && ++tries < 5 ? turnedAway() : null);
+atSaved = async (name) => (name && tries === 5 ? turnedAway() : null);
+assert.ok((await call('publish_ar', { card: p10.card })).url);
+atSave = atSaved = null;
+
+// A change of spell that could not be saved yet is kept when the publish finds a newer version.
+const p9 = await compose('p9'), fresh9 = await client('../api/mcp.js?fresh9');
+atSave = async (name) => (name ? turnedAway() : null);
+const remix9 = await fresh9.call('remix_ar', { card: p9.card, effect: 'light' });
+atSave = null;
+assert.match(remix9.card, /^HC1/);
+await other.call('issue_certificate', { card: p9.card });
+atRead = async () => new Promise((r) => realTimeout(r, 1));
+assert.ok((await fresh9.call('publish_ar', { card: remix9.card })).url);
+atRead = null;
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'));
+
+// A finished model that was put away stays known when an older change of spell is saved after it.
+ahead += 86_400_000;
+const fifteen = await compose('fifteen');
+g = gate(); reached = gate(); count = made.length;
+const real15 = Date.now;
+atSave = firstSave(async () => { reached.open(); await g.wait; });
+Date.now = () => real15() + 600_000;   // its clock is ahead, so it counts as the newer one
+const remix15 = other.call('remix_ar', { card: fifteen.card, effect: 'light' });
+await reached.wait;
+Date.now = real15;
+const in15 = await call('make_solid', { card: fifteen.card, passphrase });
+assert.equal((await call('make_solid', { card: in15.card, undo: true })).solid, false);
+g.open();
+const out15 = await call('make_solid', { card: (await remix15).card, passphrase });
+atSave = null;
+assert.equal(out15.glb, in15.glb);
+assert.equal(made.length, count + 1);
+
+// The same with this server still saving a certificate from before the model was ordered.
+const sixteen = await compose('sixteen'), fresh16 = await client('../api/mcp.js?fresh16');
+g = gate(); reached = gate(); count = made.length;
+atSave = firstSave(async () => { reached.open(); await g.wait; });
+const cert16 = fresh16.call('issue_certificate', { card: sixteen.card });
+await reached.wait;
+const in16 = await call('make_solid', { card: sixteen.card, passphrase });
+const back16 = await call('make_solid', { card: in16.card, undo: true });
+assert.equal((await fresh16.call('remix_ar', { card: back16.card, effect: 'light' })).retryLater, true);
+g.open();
+await cert16;
+const remix16 = await fresh16.call('remix_ar', { card: back16.card, effect: 'light' });
+atSave = null;
+assert.equal((await fresh16.call('make_solid', { card: remix16.card, passphrase })).glb, in16.glb);
+assert.equal(made.length, count + 1);
 
 // An order the service gave up on, asked about by two calls without the passphrase: no new order.
 const nine = await compose('nine');

@@ -109,22 +109,29 @@ async function writeState(u) {
     if (r === 'failed') { await pause(250 * (k + 1)); continue; }
     let c;
     try { c = await newestState(u.ownerId, next); } catch { await pause(250 * (k + 1)); continue; }
-    if (!c || c.keep) { u.seq = next; continue; }
+    if (!c || c.keep) { u.seq = Math.max(u.seq || 0, next); continue; }
+    if (u.savedJson && u.seq >= c.q) continue;   // another call here has got further while this was being read
     if ((c.ct || 0) > (u.composedAt || 0)) {   // it holds a newer character: ours is out of date
       applyState(u, c);
       u.working = workNow(u, c);
       if (JSON.stringify(stateOf(u)) === u.savedJson) return true;
       continue;
     }
-    u.working = workNow(u, c);
-    const a = readTok(u.arTok), b = readTok(c.ar);
-    if (a && b && a.i === b.i && c.hu && !u.hackarsUrl) { u.hackarsUrl = c.hu; u.hackarsProjectId = c.hp || null; }   // published meanwhile
-    // A solid model ordered or finished meanwhile belongs to the same character.
-    if (a && b && a.g === b.g && !a.so && (b.so || b.sq || b.tk)) u.arTok = packTok({ ...a, so: b.so, sq: b.sq, tk: b.tk });
-    else if (a?.g && b?.sg && b.sg[0] === a.g && !a.sd) u.arTok = packTok({ ...a, g: b.g, asp: b.asp, sg: b.sg, so: undefined, sq: undefined, tk: b.tk });
-    u.seq = c.q;
+    onTop(u, c);
   }
   return false;
+}
+// What this instance holds is the newer character, or a change to the same one. It goes on top of the
+// version that got in first, with what only that version knows.
+function onTop(u, c) {
+  u.working = workNow(u, c);
+  const a = readTok(u.arTok), b = readTok(c.ar);
+  if (a && b && a.i === b.i && c.hu && !u.hackarsUrl) { u.hackarsUrl = c.hu; u.hackarsProjectId = c.hp || null; }   // published meanwhile
+  // A solid model ordered, finished or put away meanwhile belongs to the same character.
+  if (a?.g && a.g === b?.g && b.sd && !a.sd) u.arTok = packTok({ ...a, sd: b.sd, so: undefined, sq: undefined, tk: b.tk });
+  else if (a && b && a.g === b.g && !a.so && (b.so || b.sq || b.tk)) u.arTok = packTok({ ...a, so: b.so, sq: b.sq, tk: b.tk });
+  else if (a?.g && b?.sg && b.sg[0] === a.g && !a.sd) u.arTok = packTok({ ...a, g: b.g, asp: b.asp, sg: b.sg, so: undefined, sq: undefined, tk: b.tk });
+  u.seq = c.q;
 }
 // The note to keep when another version got in first: our own job while it runs, nothing once it is
 // done (the other version may have copied our note), or else the job somebody else has.
@@ -143,7 +150,9 @@ async function claimWork(u) {
   const hold = (t) => { u.working = u.mine = t; u.holding = true; return 'claimed'; };
   for (let k = 0; k < 6; k++) {
     for (let n = 0; saving(u) && n < 200; n++) await pause(100);   // another call on this instance is writing
-    if (saving(u) || inHand(u) || stillWorking(u)) return 'busy';
+    if (saving(u) || inHand(u)) return 'busy';
+    if (tried.includes(u.working)) return hold(u.working);   // saved after all: only the answer was lost, and another call here has read it
+    if (stillWorking(u)) return 'busy';
     const next = (u.seq || 0) + 1, t = Date.now() + Math.random(), json = JSON.stringify({ ...stateOf(u), w: t });
     tried.push(t);
     const r = await saveVersion(u.ownerId, next, json);
@@ -152,11 +161,12 @@ async function claimWork(u) {
     let c;
     try { c = await newestState(u.ownerId, next); } catch { await pause(250 * (k + 1)); continue; }
     if (inHand(u)) return 'busy';
-    if (c && !c.keep) applyState(u, c); else u.seq = next;
-    if (tried.includes(u.working)) return hold(u.working);   // it was saved after all, only the answer was lost
-    if (stillWorking(u)) return 'busy';
+    if (!c || c.keep) u.seq = Math.max(u.seq || 0, next);
+    else if (saving(u) || (u.savedJson && u.seq >= c.q)) continue;   // another call here has got further while this was being read
+    else if ((c.ct || 0) < (u.composedAt || 0)) onTop(u, c);         // a newer character that could not be saved yet
+    else applyState(u, c);
   }
-  return 'down';
+  return tried.includes(u.working) ? hold(u.working) : stillWorking(u) ? 'busy' : 'down';
 }
 // Calls on the same instance share u, so one of them may hold the job already. A job that was cut off
 // and never released stops counting after the time other instances wait for it.
@@ -216,9 +226,15 @@ const getU = async (nickname, card) => {
     if (!users.has(c.o)) users.set(c.o, { ...freshUser(c.n || nickname), ownerId: c.o });
     const u = users.get(c.o);
     if (c.keep) return u;
-    // The saved state is the truth, unless this instance is doing the job or saving right now, or has
-    // got further while this was being read.
-    if (c.q) { if (!inHand(u) && !saving(u) && !(u.savedJson && u.seq >= c.q)) applyState(u, c); return u; }
+    // The saved state is the truth, unless this instance is doing the job or has got further while this
+    // was being read. A save that is on its way here from an older state is given time to look first.
+    if (c.q) {
+      const behind = () => !inHand(u) && !(u.savedJson && u.seq >= c.q);
+      for (let n = 0; behind() && saving(u) && n < 200; n++) await pause(100);
+      if (behind() && saving(u)) return { ...freshUser(nickname), badCard: true, readFailed: true };
+      if (behind()) applyState(u, c);
+      return u;
+    }
     if (c.a) u.agreed = true;
     if (c.t && !u.theme) u.theme = c.t;
     if (c.ar && !u.arTok) { u.arTok = c.ar; const p = readTok(c.ar); if (p) u.arId = p.i; }
