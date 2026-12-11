@@ -93,9 +93,10 @@ globalThis.fetch = async (url, init = {}) => {
     assert.equal(init.headers.authorization, 'Bearer tsk_test');
     if (init.method === 'POST') { if (refuse) return Response.json(refuse.body, { status: refuse.status }); const b = JSON.parse(init.body); made.push(b); await atStart?.(); if (lost) throw new Error('connection reset'); return Response.json({ code: 0, data: { task_id: `task-${made.length}` } }); }
     const n = u.split('/').pop();
-    await atWait?.();
+    const unsure = await atWait?.();
+    if (unsure) return unsure;
     // By the time anybody waits for a model its number is saved, so a call cut off here does not pay twice.
-    assert.ok([...store.values()].some((v) => (v.match(/eyJ[\w-]+/g) || []).some((b) => Buffer.from(b, 'base64url').toString().includes(`"so":"${n}"`))), 'the number is not saved yet');
+    assert.ok([...store.values()].some((v) => v.includes(`"task":"${n}"`)), 'the number is not saved yet');
     return Response.json({ code: 0, data: { task_id: n, ...task } });
   }
   if (u === 'https://cdn.service/model.glb') return model();
@@ -151,7 +152,9 @@ const compose = async (nickname) => {
 
 // Only with the passphrase, and the semi-3D character is untouched without it.
 const one = await compose('one');
+const lines = store.size;
 for (const wrong of [undefined, '', 'open sesam', 'OPEN SESAME']) assert.equal((await call('make_solid', { card: one.card, passphrase: wrong })).needsPassphrase, true);
+assert.equal(store.size, lines, 'a stranger writes nothing');
 assert.equal(made.length, 0);
 
 // Made, published as a solid without the drawing's faces, and the picture was the full cut-out.
@@ -287,7 +290,7 @@ const slow8 = await compose('slow8');
 let ordered;
 const order = new Promise((r) => { ordered = r; });
 slip = { saved: false };
-atSave = async (name, b64) => { const t = name && Buffer.from(b64, 'base64').toString(); if (t && !slip.saved) { slip.saved = true; await order; } else if (t?.includes('"so"') || /eyJ/.test(t || '') && (t.match(/eyJ[\w-]+/g) || []).some((b) => Buffer.from(b, 'base64url').toString().includes('"so":'))) realTimeout(ordered, 5); };
+atSave = async (name, b64) => { const t = name && Buffer.from(b64, 'base64').toString(); if (t && !slip.saved) { slip.saved = true; await order; } else if (t?.includes('"task":')) realTimeout(ordered, 5); };
 const remixing = other.call('remix_ar', { card: slow8.card, effect: 'light' });
 await nap(20);
 task = { status: 'running' };
@@ -316,7 +319,7 @@ assert.equal(made.length, orders);
 // The instance itself is free again as well.
 assert.equal((await call('make_solid', { card: dead.card, passphrase })).askBeforeAgain, true);
 
-// Nothing is ordered when "being ordered" cannot be saved.
+// Nothing is ordered when the order cannot be written down.
 ahead += 86_400_000;
 const down = await compose('down');
 let saves = 0;
@@ -664,7 +667,7 @@ let from20 = (await theme20).card;
 for (let k = 0; k < 3; k++) { const r = await late20.call('make_solid', { card: from20, passphrase }); assert.equal(r.askBeforeAgain, true); from20 = r.card; }
 assert.equal(made.length, count + 2);
 
-// "Being ordered" is saved but the answer is lost, and a change of spell gets in before the next try.
+// The order is written down but the answer is lost, and a change of spell gets in before the next try.
 ahead += 86_400_000;
 const nineteen = await compose('nineteen');
 task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
@@ -672,9 +675,8 @@ g = gate(); reached = gate(); count = made.length;
 atSave = firstSave(async () => { reached.open(); await g.wait; });
 const remix19 = other.call('remix_ar', { card: nineteen.card, effect: 'light' });
 await reached.wait;
-const ordering = (json) => (json.match(/eyJ[\w-]+/g) || []).some((b) => Buffer.from(b, 'base64url').toString().includes('"sq":1'));
 let cut = false;
-atSaved = async (name) => { if (cut || !name || !ordering(store.get(name))) return null; cut = true; g.open(); await remix19; return turnedAway(); };
+atSaved = async (name) => { if (cut || !name || !store.get(name).startsWith('{"at":')) return null; cut = true; g.open(); await remix19; return turnedAway(); };
 const in19 = await call('make_solid', { card: nineteen.card, passphrase });
 atSave = atSaved = null;
 assert.ok(cut);
@@ -682,6 +684,96 @@ assert.equal(in19.solid, true);
 assert.equal(made.length, count + 1);
 await call('publish_ar', { card: in19.card });
 assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'), 'the new spell was lost');
+
+// ---- what was ordered is kept apart from the session ----
+// A long card from before the order brings the character back over a newer one, with no trace of the
+// order in it. The book still has it: first as one that may be there, then as the finished model.
+ahead += 86_400_000;
+const maker21 = await client('../api/mcp.js?maker21');
+const started21 = await maker21.call('start_create', { nickname: 'twentyone', theme: 'a small lantern', agreed: true });
+let through = 1;   // the job is taken, and then nothing can be saved
+atSave = async (name) => (name && --through < 0 ? turnedAway() : null);
+const long21 = (await maker21.call('compose_ar', { nickname: 'twentyone', card: started21.card })).card;
+atSave = null;
+assert.match(long21, /^HC1/);
+ahead += 1000; count = made.length; lost = true;
+const r21 = await maker21.call('make_solid', { card: long21, passphrase });
+assert.equal(r21.askBeforeAgain, true);
+lost = false;
+const next21 = await maker21.call('start_create', { nickname: 'twentyone', card: r21.card, theme: 'a brass bell', agreed: true });
+await maker21.call('compose_ar', { nickname: 'twentyone', card: next21.card });
+ahead += 1000;
+const old21 = await (await client('../api/mcp.js?old21')).call('remix_ar', { card: long21, effect: 'light' });
+assert.equal((await call('make_solid', { card: old21.card, passphrase })).askBeforeAgain, true);
+assert.equal(made.length, count + 1);
+const in21 = await call('make_solid', { card: old21.card, passphrase, again: true });
+assert.equal(in21.solid, true);
+assert.equal(made.length, count + 2);
+const older21 = await (await client('../api/mcp.js?older21')).call('remix_ar', { card: long21, effect: 'starfall' });
+assert.equal((await call('make_solid', { card: older21.card })).glb, in21.glb, 'the paid model is put in again, and needs no passphrase');
+assert.equal(made.length, count + 2);
+
+// Turned away, and the note of that gets through without its answer. Somebody else orders meanwhile.
+ahead += 86_400_000;
+const c22 = await compose('twentytwo'), mine22 = await client('../api/mcp.js?mine22');
+g = gate(); reached = gate(); count = made.length;
+refuse = { status: 429, body: { code: 2000, message: 'too many at once' } };
+atSaved = async (name) => { if (!name || !store.get(name).startsWith('{"over":1')) return null; atSaved = null; reached.open(); await g.wait; return turnedAway(); };
+const first22 = mine22.call('make_solid', { card: c22.card, passphrase });
+await reached.wait;
+refuse = null; lost = true; ahead += 180_000;
+assert.equal((await other.call('make_solid', { card: c22.card, passphrase })).askBeforeAgain, true);
+lost = false;
+g.open();
+assert.equal((await first22).solidFailed, true);
+for (const s of [mine22, other, { call }]) assert.equal((await s.call('make_solid', { card: c22.card, passphrase })).askBeforeAgain, true);
+assert.equal(made.length, count + 1);
+
+// So slow that its turn was over before it ordered, and somebody else has: it does not order as well.
+ahead += 86_400_000;
+const c23 = await compose('twentythree'), slow23 = await client('../api/mcp.js?slow23');
+g = gate(); reached = gate(); count = made.length;
+task = { status: 'running' };
+atSave = async (name, b64) => { if (!name || !Buffer.from(b64, 'base64').toString().startsWith('{"at":')) return; atSave = null; reached.open(); await g.wait; };
+const first23 = slow23.call('make_solid', { card: c23.card, passphrase });
+await reached.wait;
+ahead += 180_000;
+assert.equal((await other.call('make_solid', { card: c23.card, passphrase })).stillMaking, true);
+g.open();
+assert.equal((await first23).retryLater, true);
+assert.equal(made.length, count + 1);
+
+// The service does not know the number at first. Said once, that is not the end of the model.
+let asked = 0;
+atWait = async () => (++asked < 3 ? Response.json({ code: 2001, message: 'task not found' }, { status: 404 }) : null);
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+assert.equal((await slow23.call('make_solid', { card: c23.card })).solid, true);
+assert.equal(asked, 3);
+assert.equal(made.length, count + 1);
+// Said all the time, it is.
+const c24 = await compose('twentyfour');
+atWait = async () => Response.json({ code: 2001, message: 'task not found' }, { status: 404 });
+const gone24 = await call('make_solid', { card: c24.card, passphrase });
+assert.deepEqual([gone24.solidFailed, gone24.askBeforeAgain], [true, undefined]);
+atWait = null;
+assert.equal((await call('make_solid', { card: c24.card, passphrase })).solid, true);
+assert.equal(made.length, count + 3);
+
+// Another character took its place while it was being made: that one is left as it is.
+ahead += 86_400_000;
+const c25 = await compose('twentyfive');
+count = made.length;
+let new25;
+atWait = async () => {
+  atWait = null; ahead += 180_000;
+  const s = await other.call('start_create', { nickname: 'twentyfive', card: c25.card, theme: 'a brass bell', agreed: true });
+  new25 = await other.call('compose_ar', { nickname: 'twentyfive', card: s.card });
+};
+const r25 = await call('make_solid', { card: c25.card, passphrase });
+assert.deepEqual([r25.solid, r25.characterChanged], [false, true]);
+await call('publish_ar', { card: r25.card });
+assert.equal(pages.publish.at(-1).modelGlbUrl, new25.glb);
+assert.equal(made.length, count + 1);
 
 // An order the service gave up on, asked about by two calls without the passphrase: no new order.
 const nine = await compose('nine');

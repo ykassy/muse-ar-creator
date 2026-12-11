@@ -9,7 +9,7 @@ import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypt
 import { inflateSync, deflateSync } from 'node:zlib';
 import { z } from 'zod';
 import { buildFittingGlb } from './glb.mjs';
-import { startSolid, waitSolid, takeTicket, today, dressSolid } from './solid.mjs';
+import { startSolid, waitSolid, orderBook, takeTicket, today, dressSolid } from './solid.mjs';
 import { findViews, ownArt } from './sheet.mjs';
 import { normAns, answerForms } from './answers.mjs';
 import { parseSamText, decodeOneBitMask } from './sam.mjs';
@@ -130,17 +130,26 @@ function onTop(u, c) {
   u.working = workNow(u, c);
   const a = readTok(u.arTok), b = readTok(c.ar), known = u.savedJson ? readTok(JSON.parse(u.savedJson).ar) : null;
   if (a && b && a.i === b.i && c.hu && !u.hackarsUrl) { u.hackarsUrl = c.hu; u.hackarsProjectId = c.hp || null; }   // published meanwhile
-  // A solid model ordered, finished or put away meanwhile belongs to the same character.
-  const order = (t) => JSON.stringify([t?.so, t?.sq, t?.tk]), was = order(known?.g === a?.g ? known : null);
-  if (a?.g && a.g === b?.g && b.sd && !a.sd) u.arTok = packTok({ ...a, sd: b.sd, so: undefined, sq: undefined, tk: b.tk });
-  else if (a && b && a.g === b.g && order(a) !== order(b)) {
-    if (order(a) === was) u.arTok = packTok({ ...a, so: b.so, sq: b.sq, tk: b.tk });   // the order moved on over there, not here
-    else if (order(b) !== was) u.arTok = packTok({ ...a, so: a.so || b.so, sq: a.sq || b.sq || (a.so && b.so && a.so !== b.so ? 1 : undefined), tk: a.tk && b.tk });   // on both sides: one may be paid for that no number is left of, so ask first
-  }
-  else if (a?.g && b?.sg && b.sg[0] === a.g && !a.sd) u.arTok = packTok({ ...a, g: b.g, asp: b.asp, sg: b.sg, so: undefined, sq: undefined, tk: b.tk });
+  // Made solid, or put back, over there while only the spell was changed here: both stay.
+  if (a?.g && b && a.g !== b.g && semi(a) === semi(b) && (semi(known) === semi(a) ? known.g === a.g : b.sg)) newModel(u, { ...a, g: b.g, asp: b.asp, sg: b.sg });
   const there = { nickname: u.nickname, ownerId: u.ownerId };   // from here on, that version is the one last seen
   applyState(there, c);
   u.savedJson = there.savedJson; u.seq = c.q;
+}
+// The semi-3D model of a character, also while a solid one (sg keeps the semi-3D one) stands in for it.
+const semi = (p) => p?.sg?.[0] || p?.g || null;
+// A different model is a different project, so the old link and certificate do not carry over.
+function newModel(u, p) {
+  const i = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0');
+  Object.assign(u, { arTok: packTok({ ...p, i }), arId: i, hackarsUrl: null, hackarsProjectId: null, playUrl: null, certTok: null });
+}
+// What other instances have saved meanwhile. Not while there is something here that is not saved yet:
+// then the next save brings the two together.
+async function catchUp(u) {
+  const c = await newestState(u.ownerId, u.seq || 0).catch(() => null);
+  if (!c || c.keep || c.q <= (u.seq || 0) || saving(u) || JSON.stringify(stateOf(u)) !== u.savedJson) return;
+  applyState(u, c);
+  u.working = workNow(u, c);
 }
 // The note to keep when another version got in first: our own job while it runs, nothing once it is
 // done (the other version may have copied our note), or else the job somebody else has.
@@ -2130,75 +2139,76 @@ function buildServer() {
     if (stillWorking(u)) return busyReply(u, 'make_solid');
     if (!u.arTok) return { content: [{ type: 'text', text: 'まだARができてないみたい。先に compose_ar で組み立ててね。' }], structuredContent: { needsCompose: true, card: await packCard(u) } };
     const say = async (ja, en, more) => ({ content: [{ type: 'text', text: readTok(u.arTok)?.lg === 'en' ? en : ja }], structuredContent: { ...more, card: await packCard(u) } });
-    // a different model is a different project, so the old link and certificate do not carry over
-    const swap = (p) => { const i = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0'); Object.assign(u, { arTok: packTok({ ...p, i }), arId: i, hackarsUrl: null, hackarsProjectId: null, playUrl: null, certTok: null, composedAt: Date.now() }); };
-    const first = readTok(u.arTok) || {};
+    const swap = (p) => { newModel(u, p); u.composedAt = Date.now(); };
+    const first = readTok(u.arTok) || {}, drawing = semi(first), art = first.cu || first.f?.neutral;
     if (undo) {
-      if (first.sg) swap({ ...first, g: first.sg[0], asp: first.sg[1], sg: undefined, sd: [first.g, first.asp] });
+      if (first.sg) swap({ ...first, g: first.sg[0], asp: first.sg[1], sg: undefined });
       return say('半立体に戻したよ。このまま publish_ar で公開できるよ。', 'Back to the semi-3D model. It is ready for publish_ar.', { solid: false });
     }
     const done = () => say('立体にできたよ！後ろや横からも見られる3Dモデルになったよ。このまま publish_ar で公開してね。「半立体に戻して」と言えば戻せるよ。', 'It is solid now: a 3D model with a real back and sides. Publish it with publish_ar. Say "back to semi-3D" to undo.', { solid: true, glb: readTok(u.arTok)?.g || null });
-    if (first.sd) swap({ ...first, g: first.sd[0], asp: first.sd[1], sg: [first.g, first.asp], sd: undefined });   // it was made before: no need to make it again
-    if (first.sg || first.sd) return done();
+    if (first.sg) return done();
+    if (!art || !drawing) return say('このキャラは元の絵が残っていないので、立体にできなかったよ。半立体のまま公開できるよ。', 'The picture of this character is not stored, so it cannot be made solid. The semi-3D one can be published.', { solid: false });
     const noEntry = () => say('立体にするのは社内用だよ。合言葉が合わなかったので、何も変えていないよ。半立体のままなら、そのまま publish_ar で公開できるよ。', 'Solid models are for HACK IT staff only. The passphrase did not match, so nothing changed. The semi-3D character can still be published with publish_ar.', { needsPassphrase: true });
-    if (!first.so && !sameText(passphrase, SOLID_CODE)) return noEntry();
+    // What was ordered for this drawing is in the book, not in the session: see orderBook.
+    const seenName = (name) => readVersion(`${PLAY_JSON_BASE}code/${name}.json?v=${Date.now()}`);
+    const book = orderBook({ seen: seenName, take: saveName }, SECRET, drawing);
+    const mayOrder = sameText(passphrase, SOLID_CODE);
+    let line;
+    try { line = await book.last(); } catch { return retryReply(); }
+    if (!line.glb && (!line.task || line.over) && !mayOrder) return noEntry();
     const claim = await claimWork(u);
     if (claim !== 'claimed') return claim === 'busy' ? busyReply(u, 'make_solid') : retryReply();
-    let p = readTok(u.arTok) || {};   // the claim may have brought in a call that finished meanwhile
-    const keep = (more) => { p = { ...p, ...more }; u.arTok = packTok(p); };
-    // Into the saved state, also when a change of spell got in first. False when it could not be saved.
-    const save = async (more) => {
-      for (let k = 0; k < 3; k++) {
-        keep(more);
-        const saved = (await packCard(u)).startsWith('HC3.'), now = readTok(u.arTok) || {};
-        p = now;   // also when it went well: a change of spell may have come in with it
-        if (Object.keys(more).every((x) => now[x] === more[x] || (x === 'sq' && now.sq))) return saved;   // "ask first" may have been added
-      }
-      return false;
+    const end = (f, ...a) => { releaseWork(u); return f(...a); };
+    const later = async () => { await packCard(u); return retryReply(); };
+    const putIn = async ({ glb, asp }) => {
+      await catchUp(u);
+      const p = readTok(u.arTok) || {};
+      if (semi(p) !== drawing) return end(say, '立体はできたけど、そのあいだに別のキャラに変わっていたので、入れ替えなかったよ。', 'The solid model is ready, but the character was changed meanwhile, so it was not put in.', { solid: false, characterChanged: true });
+      if (!p.sg) swap({ ...p, g: glb, asp, sg: [p.g, p.asp] });
+      return end(done);
     };
-    const later = async () => { releaseWork(u); await packCard(u); return retryReply(); };
+    let tag;
+    line = { n: 0 };
     try {
-      if (p.sd) swap({ ...p, g: p.sd[0], asp: p.sd[1], sg: [p.g, p.asp], sd: undefined });
-      if (p.sg || p.sd) { releaseWork(u); return done(); }
-      if (!p.so) {
-        if (!sameText(passphrase, SOLID_CODE)) { releaseWork(u); return noEntry(); }   // the model this call came for is gone
-        if (p.sq && !again) { releaseWork(u); return say('前に頼んだ分の返事が届かなかったので、もう1体できているかもしれないよ。いま作り直すと2体目になるので、ユーザーに聞いてね。作り直すなら again を true にして呼んでね。半立体のままなら、そのまま publish_ar で公開できるよ。', 'No answer came back last time, so one may already have been made. Making it now may make a second one: ask the user first, then call again with again: true. The semi-3D one can be published with publish_ar.', { solid: false, askBeforeAgain: true }); }
-        const art = p.cu || p.f?.neutral;
-        if (!art || !p.g) { releaseWork(u); return say('このキャラは元の絵が残っていないので、立体にできなかったよ。半立体のまま公開できるよ。', 'The picture of this character is not stored, so it cannot be made solid. The semi-3D one can be published.', { solid: false }); }
+      line = await book.last();   // again, now that nobody else is at it
+      if (line.glb) return await putIn(line);
+      if (!line.task || line.over) {
+        if (!mayOrder) return end(noEntry);
+        const open = line.open || (line.n && !line.over) ? 1 : undefined;   // one that may be there, with no number left to find it by
+        if (open && !again) return end(say, '前に頼んだ分の返事が届かなかったので、もう1体できているかもしれないよ。いま作り直すと2体目になるので、ユーザーに聞いてね。作り直すなら again を true にして呼んでね。半立体のままなら、そのまま publish_ar で公開できるよ。', 'No answer came back last time, so one may already have been made. Making it now may make a second one: ask the user first, then call again with again: true. The semi-3D one can be published with publish_ar.', { solid: false, askBeforeAgain: true });
         const day = today();
-        const ticket = p.tk === day ? 'saved' : await takeTicket({ seen: (name) => readVersion(`${PLAY_JSON_BASE}code/${name}.json?v=${Date.now()}`), take: (name) => saveName(name, '{"solid model":"one"}') }, SECRET, SOLID_DAILY, day);
+        const ticket = line.over && line.day === day ? 'saved' : await takeTicket({ seen: seenName, take: (name) => saveName(name, '{"solid model":"one"}') }, SECRET, SOLID_DAILY, day);
         console.log('[AR] solid-ticket', JSON.stringify({ ticket }));
-        if (ticket !== 'saved') { releaseWork(u); return ticket === 'full' ? say('今日の分の立体は、もう作り終わったよ。明日また作れるよ。半立体のままなら、いま公開できるよ。', 'Today\'s solid models are all used up. Try again tomorrow, or publish the semi-3D one now.', { solid: false, dayIsFull: true }) : later(); }
-        // "Being ordered" is saved before the order goes out, so whatever breaks off after this, the next
-        // call knows that a model may have been paid for.
-        const before = p.sq;   // an earlier order that was never answered stays noted until a model is there
-        if (!await save({ sq: 1, tk: undefined })) { keep({ sq: before, tk: day }); return later(); }
-        const tag = `ar-${u.arId}-${t0}`;
-        const so = await startSolid(p.cu || p.f?.neutral || art, SOLID_KEY, tag).catch((e) => { if (e.refused) keep({ sq: before, tk: day }); throw Object.assign(e, { tag }); });   // refused: nothing was made, and the day's ticket is still good
-        console.log('[AR] solid-started', JSON.stringify({ task: so, tag }));
-        await save({ so, sq: before });   // from here on every call goes back to this model
+        if (ticket !== 'saved') return ticket === 'full' ? end(say, '今日の分の立体は、もう作り終わったよ。明日また作れるよ。半立体のままなら、いま公開できるよ。', 'Today\'s solid models are all used up. Try again tomorrow, or publish the semi-3D one now.', { solid: false, dayIsFull: true }) : end(later);
+        // The line goes in before the order goes out, and only one call can write it. So whatever breaks off
+        // after this, or runs beside it, knows that a model may have been paid for.
+        const n = line.n + 1;
+        if (!await book.begin(n, open)) return end(later);
+        line = { n, open };
+        tag = `ar-${u.arId}-${t0}`;
+        try { line.task = await startSolid(art, SOLID_KEY, tag); }
+        catch (e) { if (e.refused) { line.over = 1; await book.ended(n, { over: 1, day }); } throw e; }   // refused: nothing was made, and the day's ticket is still good
+        console.log('[AR] solid-started', JSON.stringify({ task: line.task, tag }));
+        await book.started(n, line.task);   // from here on every call goes back to this model
       }
-      const modelUrl = await waitSolid(p.so, SOLID_KEY, t0 + 120_000);
-      if (!modelUrl) { releaseWork(u); return say('立体はまだ作っている途中だよ。30秒ほど待って、同じ card と合言葉でもう一度 make_solid を呼んでね。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card and passphrase. It goes on from here.', { stillMaking: true }); }
+      const modelUrl = await waitSolid(line.task, SOLID_KEY, t0 + 120_000).catch(async (e) => { if (e.over) { line.over = 1; await book.ended(line.n, { over: 1 }); } throw e; });
+      if (!modelUrl) return end(say, '立体はまだ作っている途中だよ。30秒ほど待って、同じ card と合言葉でもう一度 make_solid を呼んでね。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card and passphrase. It goes on from here.', { stillMaking: true });
       const r = await fetch(modelUrl, { signal: AbortSignal.timeout(20_000) });
       if (!r.ok) throw new Error('model download ' + r.status);
       const { glb, aspect } = dressSolid(Buffer.from(await r.arrayBuffer()), { encodePng });
       const url = await storeAsset('glb', glb) || await storeAsset('glb', glb);
       if (!url) throw new Error('the model could not be stored');
-      const { so, sq, ...rest } = p;
-      swap({ ...rest, g: url, asp: aspect, sg: [p.g, p.asp] });
-      releaseWork(u);
+      await book.ended(line.n, { glb: url, asp: aspect });
       console.log('[AR] solid-done', JSON.stringify({ nickname: u.nickname, bytes: glb.length, ms: Date.now() - t0 }));
-      return done();
+      return await putIn({ glb: url, asp: aspect });
     } catch (e) {
-      console.log('[AR] solid-failed', JSON.stringify({ error: String(e?.message || e), task: p.so, tag: e?.tag, ms: Date.now() - t0 }));
-      if (e?.over) keep({ so: undefined });   // the service says there will be no model. After anything else the paid one is still there
-      releaseWork(u);
-      const [ja, en] = p.so ? ['少し待って、同じ card と合言葉でもう一度 make_solid を呼ぶと、続きから進めるよ。続くようなら、管理している人に伝えてね。', 'Call make_solid again with the same card and passphrase in a moment to go on from here. If it keeps happening, tell the person in charge.']
-        : p.sq ? ['頼んだ返事が届かなかったので、できているかどうか分からないよ。作り直すと2体目になるかもしれないから、ユーザーに聞いてね。', 'No answer came back, so it may or may not have been made. Making it again may make a second one: ask the user first.']
-        : e?.over ? ['もう一度頼むこともできるよ。', 'You can ask again.']
+      console.log('[AR] solid-failed', JSON.stringify({ error: String(e?.message || e), task: line.task, tag, ms: Date.now() - t0 }));
+      const going = line.task && !line.over, unknown = !going && (line.open || (line.n && !line.over));
+      const [ja, en] = going ? ['少し待って、同じ card と合言葉でもう一度 make_solid を呼ぶと、続きから進めるよ。続くようなら、管理している人に伝えてね。', 'Call make_solid again with the same card and passphrase in a moment to go on from here. If it keeps happening, tell the person in charge.']
+        : unknown ? ['頼んだ返事が届かなかったので、できているかどうか分からないよ。作り直すと2体目になるかもしれないから、ユーザーに聞いてね。', 'No answer came back, so it may or may not have been made. Making it again may make a second one: ask the user first.']
+        : line.task ? ['もう一度頼むこともできるよ。', 'You can ask again.']
         : ['いまは立体を作れないみたい。少し待ってもだめなら、管理している人に伝えてね。', 'Solid models cannot be made right now. If it is still so in a while, tell the person in charge.'];
-      return say(`立体がうまくできなかったよ。${ja}半立体のままなら、そのまま publish_ar で公開できるよ。`, `The solid model did not work out. ${en} The semi-3D one can be published with publish_ar.`, { solid: false, solidFailed: true, ...(p.sq ? { askBeforeAgain: true } : {}) });
+      return end(say, `立体がうまくできなかったよ。${ja}半立体のままなら、そのまま publish_ar で公開できるよ。`, `The solid model did not work out. ${en} The semi-3D one can be published with publish_ar.`, { solid: false, solidFailed: true, ...(unknown ? { askBeforeAgain: true } : {}) });
     }
   });
 
@@ -2219,7 +2229,7 @@ function buildServer() {
     const p = readTok(u.arTok) || {};
     const ef = effect || p.e || 'lightning';
     const arId = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0');
-    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, um: p.um, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, cu: p.cu, so: p.so, sq: p.sq, tk: p.tk, sg: p.sg, sd: p.sd, nm: p.nm, ps: p.ps, lg: p.lg });
+    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, um: p.um, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, cu: p.cu, sg: p.sg, nm: p.nm, ps: p.ps, lg: p.lg });
     u.arTok = arTok; u.arId = arId; u.hackarsUrl = null; u.hackarsProjectId = null; u.certTok = null; u.composedAt = Date.now();
     const text = `変えたよ！魔法：${spellOf(ef).label}\nこのまま publish_ar で新しい公開リンクを出すね。`;
     return { content: [{ type: 'text', text }], structuredContent: { title: p.ti, effect: ef, card: await packCard(u) } };

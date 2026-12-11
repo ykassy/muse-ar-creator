@@ -2,7 +2,7 @@
 // API v3) and the model that comes back is dressed like the semi-3D ones in glb.mjs - standing on
 // the floor, facing the viewer, the same height, the same nine clips and the same floor shadow - so
 // the player treats both alike.
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import jpeg from 'jpeg-js';
 import { FIG_H, MAX_GLB_BYTES, rigWeights, rigNodes, rigBinds, clipAnimations, blobShadowPng, glbWriter } from './glb.mjs';
 
@@ -34,12 +34,14 @@ export async function startSolid(imageUrl, key, tag) {
 // The model's address when it is ready, null when it needs more time. An error with `over` means there
 // will never be one; any other error (a wrong key, say) leaves the task to be read again later.
 export async function waitSolid(taskId, key, until) {
+  let unknown = 0;
   for (;;) {
     let d = null;
-    try { d = await api(`/tasks/${encodeURIComponent(taskId)}`, key); }
+    try { d = await api(`/tasks/${encodeURIComponent(taskId)}`, key); unknown = 0; }
     catch (e) {
-      if (e.status === 400 || e.status === 404) throw Object.assign(e, { over: true });
       if (e.status === 401 || e.status === 403) throw e;
+      if (e.status !== 400 && e.status !== 404) unknown = 0;
+      else if (Date.now() - (unknown ||= Date.now()) > 30_000) throw Object.assign(e, { over: true });   // said once, it may only be too early to ask
     }   // a network slip or a busy service: ask again
     if (d?.status === 'success' && d.output?.model_url) return d.output.model_url;
     if (d && (['failed', 'cancelled', 'banned', 'expired', 'success'].includes(d.status))) throw Object.assign(new Error(`solid task ${d.status} ${d.error_code ?? ''}`), { over: true });
@@ -48,14 +50,49 @@ export async function waitSolid(taskId, key, until) {
   }
 }
 
+const codeName = (secret, what, n) => `${createHmac('sha256', secret).update(what).digest('hex').slice(0, 12).toUpperCase()}-${String(n).padStart(4, '0')}`;
+
+// What was ordered for a drawing is written down in the asset store, each line once and for good, and
+// apart from the session: however calls overlap, and whatever becomes of a session, the line is still
+// there. Order n has up to three: it is about to go out, its number at the service, and how it ended
+// ({ over } when nothing came of it, { glb, asp } when the model is there). `seen` reads a name, `take`
+// saves one: 'saved', 'taken' or 'failed'.
+export function orderBook({ seen, take }, secret, drawing) {
+  const name = (line, n) => codeName(secret, `solid ${line}:${drawing}`, n);
+  // True when the line is there and it is this call's.
+  const write = async (line, n, what) => {
+    const me = randomUUID(), json = JSON.stringify({ ...what, me });
+    for (let k = 0; k < 4; k++) {
+      if (await take(name(line, n), json) === 'saved') return true;
+      const there = await seen(name(line, n)).catch(() => null);   // "taken" can be this very line, saved without the answer getting through
+      if (there) return there.me === me;
+      await new Promise((r) => setTimeout(r, 400 * (k + 1)));
+    }
+    return false;
+  };
+  return {
+    // The last order: n is 0 when there was none. With no task and no end, nobody knows what became of
+    // it; `open` says that of one before it.
+    async last() {
+      let n = 0, order = null;
+      for (let next; (next = await seen(name('order', n + 1))); n++) order = next;
+      if (!n) return { n };
+      const [task, end] = await Promise.all([seen(name('task', n)), seen(name('end', n))]);
+      return { n, open: order.open, task: task?.task, over: end?.over, day: end?.day, glb: end?.glb, asp: end?.asp };
+    },
+    begin: (n, open) => write('order', n, { at: Date.now(), open }),
+    started: (n, task) => write('task', n, { task }),
+    ended: (n, how) => write('end', n, how),
+  };
+}
+
 // A day's number of solid models is counted with write-once names in the asset store, so every
 // server instance sees the same count. `take` saves a name: 'saved', 'taken' or 'failed'. `seen` looks
 // first, because the store takes only so many writes a minute and other people's characters need them.
 export const today = () => new Date(Date.now()).toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' });
 export async function takeTicket({ seen, take }, secret, max, day = today()) {
-  const name = createHmac('sha256', secret).update(`solid:${day}`).digest('hex').slice(0, 12).toUpperCase();
   for (let n = 1; n <= max; n++) {
-    const one = `${name}-${String(n).padStart(4, '0')}`;
+    const one = codeName(secret, `solid:${day}`, n);
     if (await seen(one)) continue;
     const r = await take(one);
     if (r !== 'taken') return r;   // 'failed' does not start one: a count that cannot be kept is not a limit
