@@ -625,6 +625,45 @@ task = { status: 'failed' };
 for (let k = 0; k < 3; k++) { const r = await late18.call('make_solid', { card: from18, passphrase }); assert.equal(r.askBeforeAgain, true); from18 = r.card; }
 assert.equal(made.length, count + 2);
 
+// On a server with two saves on their way, the answer to the older one comes last. It does not turn back
+// what that server has read since, so its other save still follows the order that came after.
+ahead += 86_400_000;
+const twenty = await compose('twenty'), mine20 = await client('../api/mcp.js?mine20'), late20 = await client('../api/mcp.js?late20');
+count = made.length;
+task = { status: 'running' };
+const gates = Object.fromEntries(['order', 'theme', 'themeAgain', 'answer', 'atTheme', 'atThemeAgain', 'atAnswer'].map((k) => [k, gate()]));
+atStart = () => gates.order.wait;
+const first20 = mine20.call('make_solid', { card: twenty.card, passphrase });
+while (made.length < count + 1) await nap(5);
+atStart = null;
+atSave = firstSave(async () => { gates.atTheme.open(); await gates.theme.wait; });
+const theme20 = late20.call('start_create', { nickname: 'twenty', card: twenty.card, theme: 'a brass bell', agreed: true });
+await gates.atTheme.wait;
+atSave = null;
+atSaved = firstSave(async () => { gates.atAnswer.open(); await gates.answer.wait; });
+const cert20 = late20.call('issue_certificate', { card: twenty.card });
+await gates.atAnswer.wait;
+atSaved = null;
+gates.order.open();
+const open20 = await first20;
+assert.equal(open20.stillMaking, true);
+atSave = firstSave(async () => { gates.atThemeAgain.open(); await gates.themeAgain.wait; });
+gates.theme.open();
+await gates.atThemeAgain.wait;
+atSave = null;
+gates.answer.open();
+await cert20;
+task = { status: 'failed' };
+const gone20 = await mine20.call('make_solid', { card: open20.card });
+assert.deepEqual([gone20.solidFailed, gone20.askBeforeAgain], [true, undefined]);
+lost = true;
+assert.equal((await mine20.call('make_solid', { card: gone20.card, passphrase })).askBeforeAgain, true);
+lost = false;
+gates.themeAgain.open();
+let from20 = (await theme20).card;
+for (let k = 0; k < 3; k++) { const r = await late20.call('make_solid', { card: from20, passphrase }); assert.equal(r.askBeforeAgain, true); from20 = r.card; }
+assert.equal(made.length, count + 2);
+
 // "Being ordered" is saved but the answer is lost, and a change of spell gets in before the next try.
 ahead += 86_400_000;
 const nineteen = await compose('nineteen');

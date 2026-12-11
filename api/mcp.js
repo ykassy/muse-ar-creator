@@ -101,11 +101,14 @@ async function saveState(u) {
 }
 // While a save is on its way, what this instance holds is newer than anything it can read.
 const saving = (u) => u.saves > 0 && Date.now() - u.savingSince < 170_000;
+// The version last seen. An answer that comes late does not turn it back: another call here may have
+// read further by then.
+const seen = (u, q, json) => { if (q >= (u.seq || 0)) { u.seq = q; u.savedJson = json; } };
 async function writeState(u) {
   for (let k = 0; k < 6; k++) {
     const next = (u.seq || 0) + 1, json = JSON.stringify(stateOf(u));
     const r = await saveVersion(u.ownerId, next, json);
-    if (r === 'saved') { u.seq = next; u.savedJson = json; return true; }
+    if (r === 'saved') { seen(u, next, json); return true; }
     if (r === 'failed') { await pause(250 * (k + 1)); continue; }
     let c;
     try { c = await newestState(u.ownerId, next); } catch { await pause(250 * (k + 1)); continue; }
@@ -162,7 +165,7 @@ async function claimWork(u) {
     const next = (u.seq || 0) + 1, t = Date.now() + Math.random(), json = JSON.stringify({ ...stateOf(u), w: t });
     tried.push(t);
     const r = await saveVersion(u.ownerId, next, json);
-    if (r === 'saved') { u.seq = next; u.savedJson = json; return hold(t); }
+    if (r === 'saved') { seen(u, next, json); return hold(t); }
     if (r === 'failed') { await pause(250 * (k + 1)); continue; }
     let c;
     try { c = await newestState(u.ownerId, next); } catch { await pause(250 * (k + 1)); continue; }
@@ -2171,7 +2174,7 @@ function buildServer() {
         const before = p.sq;   // an earlier order that was never answered stays noted until a model is there
         if (!await save({ sq: 1, tk: undefined })) { keep({ sq: before, tk: day }); return later(); }
         const tag = `ar-${u.arId}-${t0}`;
-        const so = await startSolid(art, SOLID_KEY, tag).catch((e) => { if (e.refused) keep({ sq: before, tk: day }); throw Object.assign(e, { tag }); });   // refused: nothing was made, and the day's ticket is still good
+        const so = await startSolid(p.cu || p.f?.neutral || art, SOLID_KEY, tag).catch((e) => { if (e.refused) keep({ sq: before, tk: day }); throw Object.assign(e, { tag }); });   // refused: nothing was made, and the day's ticket is still good
         console.log('[AR] solid-started', JSON.stringify({ task: so, tag }));
         await save({ so, sq: before });   // from here on every call goes back to this model
       }
