@@ -24,9 +24,10 @@ const HACKARS_API_KEY = process.env['HACKARS_API_KEY'] || '';
 // A solid 3D model instead of the semi-3D one (solid.mjs). The service's terms do not let a product
 // offer its generation to other people without its written permission, so this is for HACK IT's own
 // people: the tool does not exist until both a key and a passphrase (8 characters or more) are set.
-const SOLID_KEY = (process.env.TRIPO_API_KEY || '').trim(), SOLID_CODE = (process.env.SOLID_CODE || '').trim();
+const SOLID_KEY = (process.env.TRIPO_API_KEY || '').replace(/\s+/g, ''), SOLID_CODE = (process.env.SOLID_CODE || '').trim();
 const SOLID_DAILY = Number(process.env.SOLID_DAILY || 10);   // models a day, everyone together
 const SOLID_ON = !!(SOLID_KEY && SOLID_CODE.length >= 8 && SOLID_DAILY > 0);
+let spareTicket = '';   // the day of a ticket that was taken for an order that never went out
 const HACKARS_API_URL = process.env.HACKARS_API_URL || 'https://hackar-s.com/api/project-create';
 const ASSET_STORE_URL = process.env.ASSET_STORE_URL || 'https://hackar-s.com/api/asset-store';
 const API_BASE = 'https://api.meta.ai/v1';
@@ -2167,44 +2168,57 @@ function buildServer() {
       if (!p.sg) swap({ ...p, g: glb, asp, sg: [p.g, p.asp] });
       return end(done);
     };
-    let tag;
-    line = { n: 0 };
+    const now = readTok(u.arTok) || {};   // the claim may have brought in a call that finished meanwhile
+    if (semi(now) !== drawing) return end(say, 'そのあいだに別のキャラに変わっていたので、立体は頼まなかったよ。いまのキャラを立体にするなら、この card でもう一度 make_solid を呼んでね。', 'The character was changed meanwhile, so nothing was ordered. To make the present one solid, call make_solid again with this card.', { solid: false, characterChanged: true });
+    if (now.sg) return end(done);
+    try { line = await book.last(); } catch { return end(later); }   // again, now that nobody else is at it
+    // A line that could not be written is tried again before the answer goes out.
+    let left = [], tag;
+    const lostJa = '立体は頼めたけど、その番号の控えを残せなかったよ。次に呼んでも続きからにならないかもしれないので、管理している人に伝えてね。', lostEn = 'The solid model was ordered, but its number could not be kept, so the next call may not find it. Tell the person in charge.';
+    const note = async (f) => { if (!await f()) left.push(f); };
+    const noted = async () => { const again = left; left = []; for (const f of again) await note(f); return !left.length; };
     try {
-      line = await book.last();   // again, now that nobody else is at it
       if (line.glb) return await putIn(line);
       if (!line.task || line.over) {
         if (!mayOrder) return end(noEntry);
         const open = line.open || (line.n && !line.over) ? 1 : undefined;   // one that may be there, with no number left to find it by
         if (open && !again) return end(say, '前に頼んだ分の返事が届かなかったので、もう1体できているかもしれないよ。いま作り直すと2体目になるので、ユーザーに聞いてね。作り直すなら again を true にして呼んでね。半立体のままなら、そのまま publish_ar で公開できるよ。', 'No answer came back last time, so one may already have been made. Making it now may make a second one: ask the user first, then call again with again: true. The semi-3D one can be published with publish_ar.', { solid: false, askBeforeAgain: true });
         const day = today();
-        const ticket = line.over && line.day === day ? 'saved' : await takeTicket({ seen: seenName, take: (name) => saveName(name, '{"solid model":"one"}') }, SECRET, SOLID_DAILY, day);
+        if (Date.now() - t0 > 80_000) return end(later);   // too late to hear the answer before this call is cut off
+        if (line.n && !line.over && !await book.noNumber(line.n)) return end(later);
+        let ticket = line.over && line.day === day ? 'saved' : '';
+        if (!ticket && spareTicket === day) { spareTicket = ''; ticket = 'saved'; }
+        ticket ||= await takeTicket({ seen: seenName, take: (name) => saveName(name, '{"solid model":"one"}') }, SECRET, SOLID_DAILY, day);
         console.log('[AR] solid-ticket', JSON.stringify({ ticket }));
         if (ticket !== 'saved') return ticket === 'full' ? end(say, '今日の分の立体は、もう作り終わったよ。明日また作れるよ。半立体のままなら、いま公開できるよ。', 'Today\'s solid models are all used up. Try again tomorrow, or publish the semi-3D one now.', { solid: false, dayIsFull: true }) : end(later);
         // The line goes in before the order goes out, and only one call can write it. So whatever breaks off
         // after this, or runs beside it, knows that a model may have been paid for.
         const n = line.n + 1;
-        if (!await book.begin(n, open)) return end(later);
-        line = { n, open };
         tag = `ar-${u.arId}-${t0}`;
+        if (!await book.begin(n, open, tag)) { spareTicket = day; return end(later); }
+        line = { n, open };
+        if (Date.now() - t0 > 100_000 || today() !== day) { line.over = 1; await note(() => book.ended(n, { over: 1, day })); await noted(); return end(later); }
         try { line.task = await startSolid(art, SOLID_KEY, tag); }
-        catch (e) { if (e.refused) { line.over = 1; await book.ended(n, { over: 1, day }); } throw e; }   // refused: nothing was made, and the day's ticket is still good
+        catch (e) { if (e.refused) { line.over = 1; await note(() => book.ended(n, { over: 1, day })); } throw e; }   // refused: nothing was made, and the day's ticket is still good
         console.log('[AR] solid-started', JSON.stringify({ task: line.task, tag }));
-        await book.started(n, line.task);   // from here on every call goes back to this model
+        await note(() => book.started(n, line.task));   // from here on every call goes back to this model
       }
-      const modelUrl = await waitSolid(line.task, SOLID_KEY, t0 + 120_000).catch(async (e) => { if (e.over) { line.over = 1; await book.ended(line.n, { over: 1 }); } throw e; });
-      if (!modelUrl) return end(say, '立体はまだ作っている途中だよ。30秒ほど待って、同じ card と合言葉でもう一度 make_solid を呼んでね。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card and passphrase. It goes on from here.', { stillMaking: true });
+      const modelUrl = await waitSolid(line.task, SOLID_KEY, t0 + 120_000).catch(async (e) => { if (e.over) { line.over = 1; await note(() => book.ended(line.n, { over: 1 })); } throw e; });
+      if (!modelUrl) return await noted() ? end(say, '立体はまだ作っている途中だよ。30秒ほど待って、同じ card と合言葉でもう一度 make_solid を呼んでね（again は付けない）。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card and passphrase, without again. It goes on from here.', { stillMaking: true }) : end(say, lostJa, lostEn, { solid: false, noteFailed: true });
       const r = await fetch(modelUrl, { signal: AbortSignal.timeout(20_000) });
       if (!r.ok) throw new Error('model download ' + r.status);
       const { glb, aspect } = dressSolid(Buffer.from(await r.arrayBuffer()), { encodePng });
       const url = await storeAsset('glb', glb) || await storeAsset('glb', glb);
       if (!url) throw new Error('the model could not be stored');
-      await book.ended(line.n, { glb: url, asp: aspect });
+      await note(() => book.ended(line.n, { glb: url, asp: aspect }));
+      await noted();
       console.log('[AR] solid-done', JSON.stringify({ nickname: u.nickname, bytes: glb.length, ms: Date.now() - t0 }));
       return await putIn({ glb: url, asp: aspect });
     } catch (e) {
-      console.log('[AR] solid-failed', JSON.stringify({ error: String(e?.message || e), task: line.task, tag, ms: Date.now() - t0 }));
+      const kept = await noted();
+      console.log('[AR] solid-failed', JSON.stringify({ error: String(e?.message || e).replaceAll(SOLID_KEY, '***'), task: line.task, tag, ms: Date.now() - t0 }));
       const going = line.task && !line.over, unknown = !going && (line.open || (line.n && !line.over));
-      const [ja, en] = going ? ['少し待って、同じ card と合言葉でもう一度 make_solid を呼ぶと、続きから進めるよ。続くようなら、管理している人に伝えてね。', 'Call make_solid again with the same card and passphrase in a moment to go on from here. If it keeps happening, tell the person in charge.']
+      const [ja, en] = going && !kept ? [lostJa, lostEn] : going ? ['少し待って、同じ card と合言葉でもう一度 make_solid を呼ぶと、続きから進めるよ。続くようなら、管理している人に伝えてね。', 'Call make_solid again with the same card and passphrase in a moment to go on from here. If it keeps happening, tell the person in charge.']
         : unknown ? ['頼んだ返事が届かなかったので、できているかどうか分からないよ。作り直すと2体目になるかもしれないから、ユーザーに聞いてね。', 'No answer came back, so it may or may not have been made. Making it again may make a second one: ask the user first.']
         : line.task ? ['もう一度頼むこともできるよ。', 'You can ask again.']
         : ['いまは立体を作れないみたい。少し待ってもだめなら、管理している人に伝えてね。', 'Solid models cannot be made right now. If it is still so in a while, tell the person in charge.'];

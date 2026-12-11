@@ -117,7 +117,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.endsWith('/images/generations') || u.endsWith('/images/edits')) return Response.json({ data: [{ b64_json: drawing }], usage: {} });
   if (u.endsWith('/chat/completions')) return init.body.includes('image_url') ? chat({ ok: true, score: 9, issues: [], fix: '' }) : chat({ title: 'Lantern', text: 'A light', color: '#ffaa00', effect: 'fire', name: 'Lumi', persona: 'Warm.', ip: '', action: 'hops' });
   const m = /(?:code\/|ar-creator\/)([A-Z0-9]+-\d{4}|[0-9a-f-]{36})\.json/.exec(u);
-  if (m) { const now = store.get(m[1]); await atRead?.(); return now ? new Response(now) : new Response('{}', { status: 400 }); }
+  if (m) { const now = store.get(m[1]), odd = await atRead?.(now); if (odd) return odd; return now ? new Response(now) : new Response('{}', { status: 400 }); }
   return new Response('{}', { status: 404 });
 };
 const nap = (ms) => new Promise((r) => realTimeout(r, ms));
@@ -773,6 +773,102 @@ const r25 = await call('make_solid', { card: c25.card, passphrase });
 assert.deepEqual([r25.solid, r25.characterChanged], [false, true]);
 await call('publish_ar', { card: r25.card });
 assert.equal(pages.publish.at(-1).modelGlbUrl, new25.glb);
+assert.equal(made.length, count + 1);
+
+// An old long card while the session has gone on to another character: nothing is ordered for the old
+// one, and the card that comes back is for the new one.
+ahead += 86_400_000;
+count = made.length;
+const r26 = await (await client('../api/mcp.js?old26')).call('make_solid', { card: (await (async () => {
+  const s = await maker21.call('start_create', { nickname: 'twentysix', theme: 'a small lantern', agreed: true });
+  let through = 1;
+  atSave = async (name) => (name && --through < 0 ? turnedAway() : null);
+  const long = (await maker21.call('compose_ar', { nickname: 'twentysix', card: s.card })).card;
+  atSave = null; ahead += 1000;
+  const t = await maker21.call('start_create', { nickname: 'twentysix', card: long, theme: 'a brass bell', agreed: true });
+  await maker21.call('compose_ar', { nickname: 'twentysix', card: t.card });
+  ahead += 1000;
+  assert.match(long, /^HC1/);
+  return long;
+})()), passphrase });
+assert.deepEqual([r26.solid, r26.characterChanged], [false, true]);
+assert.equal(made.length, count);
+assert.equal((await call('make_solid', { card: r26.card, passphrase })).solid, true);
+assert.equal(made.length, count + 1);
+
+// The store takes nothing for a while, right after the order: its number is written before the answer.
+const says = (b64, start) => Buffer.from(b64, 'base64').toString().startsWith(start);
+const c27 = await compose('twentyseven');
+let turned = 0;
+task = { status: 'running' };
+atSave = async (name, b64) => (name && says(b64, '{"task":') && ++turned <= 4 ? turnedAway() : null);
+assert.equal((await call('make_solid', { card: c27.card, passphrase })).stillMaking, true);
+atSave = null;
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+assert.equal((await call('make_solid', { card: c27.card })).solid, true);
+assert.equal(made.length, count + 2);
+// When that does not work either, it says so.
+ahead += 86_400_000;
+const c28 = await compose('twentyeight');
+count = made.length;
+task = { status: 'running' };
+atSave = async (name, b64) => (name && says(b64, '{"task":') ? turnedAway() : null);
+const r28 = await call('make_solid', { card: c28.card, passphrase });
+assert.deepEqual([r28.stillMaking, r28.noteFailed], [undefined, true]);
+atSave = null;
+assert.equal((await call('make_solid', { card: c28.card, passphrase })).askBeforeAgain, true);
+// Turned away by the service while the store takes nothing: that is written as well, so nobody is asked.
+const c29 = await compose('twentynine');
+refuse = { status: 403, body: { code: 2010, message: 'not enough credit' } }; turned = 0;
+atSave = async (name, b64) => (name && says(b64, '{"over":') && ++turned <= 4 ? turnedAway() : null);
+assert.equal((await call('make_solid', { card: c29.card, passphrase })).solidFailed, true);
+atSave = null; refuse = null;
+assert.equal((await call('make_solid', { card: c29.card, passphrase })).stillMaking, true);
+assert.equal(made.length, count + 2);
+
+// "again" said once more than needed, while the model is being made and its number is overlooked once.
+const c30 = await compose('thirty');
+lost = true;
+await call('make_solid', { card: c30.card, passphrase });
+lost = false;
+assert.equal((await call('make_solid', { card: c30.card, passphrase, again: true })).stillMaking, true);
+let numbers = 0;
+atRead = async (now) => (now?.startsWith('{"task":') && ++numbers === 2 ? new Response('{}', { status: 400 }) : null);
+assert.equal((await call('make_solid', { card: c30.card, passphrase, again: true })).retryLater, true);
+atRead = null;
+assert.equal(numbers, 3);
+assert.equal((await call('make_solid', { card: c30.card, passphrase, again: true })).stillMaking, true);
+assert.equal(made.length, count + 4);
+// The book cannot be read once the turn is there: "in a moment", not "cannot be made".
+let books = 0;
+atRead = async (now) => (now?.startsWith('{"at":') && ++books > 2 ? turnedAway() : null);
+assert.equal((await call('make_solid', { card: c30.card, passphrase })).retryLater, true);
+atRead = null;
+
+// Too late to hear the answer before this call is cut off: no order, no ticket used, nobody asked later.
+ahead += 86_400_000;
+const c31 = await compose('thirtyone');
+count = made.length;
+atSave = firstSave(async () => { ahead += 85_000; });
+assert.equal((await call('make_solid', { card: c31.card, passphrase })).retryLater, true);
+for (let k = 0; k < 5; k++) {
+  atSave = async (name, b64) => { if (name && says(b64, '{"at":')) { atSave = null; ahead += 101_000; } };
+  assert.equal((await call('make_solid', { card: c31.card, passphrase })).retryLater, true);
+}
+// The same when the order cannot be written down: the ticket waits for the next try.
+const c32 = await compose('thirtytwo');
+atSave = async (name, b64) => (name && says(b64, '{"at":') ? turnedAway() : null);
+for (let k = 0; k < 5; k++) assert.equal((await call('make_solid', { card: c32.card, passphrase })).retryLater, true);
+atSave = null;
+assert.equal(made.length, count);
+assert.equal((await call('make_solid', { card: c32.card, passphrase })).stillMaking, true);
+count = made.length;
+// Finished, but with nothing in it yet.
+asked = 0;
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+atWait = async () => (++asked < 3 ? Response.json({ code: 0, data: { status: 'success', output: {} } }) : null);
+assert.equal((await call('make_solid', { card: c31.card, passphrase })).solid, true);
+atWait = null;
 assert.equal(made.length, count + 1);
 
 // An order the service gave up on, asked about by two calls without the passphrase: no new order.

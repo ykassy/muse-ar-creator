@@ -34,17 +34,19 @@ export async function startSolid(imageUrl, key, tag) {
 // The model's address when it is ready, null when it needs more time. An error with `over` means there
 // will never be one; any other error (a wrong key, say) leaves the task to be read again later.
 export async function waitSolid(taskId, key, until) {
-  let unknown = 0;
+  let since = 0;
   for (;;) {
-    let d = null;
-    try { d = await api(`/tasks/${encodeURIComponent(taskId)}`, key); unknown = 0; }
+    let d = null, none = null;   // none: no such task, or finished with nothing in it. Said once, it may only be too early to ask
+    try { d = await api(`/tasks/${encodeURIComponent(taskId)}`, key); }
     catch (e) {
       if (e.status === 401 || e.status === 403) throw e;
-      if (e.status !== 400 && e.status !== 404) unknown = 0;
-      else if (Date.now() - (unknown ||= Date.now()) > 30_000) throw Object.assign(e, { over: true });   // said once, it may only be too early to ask
+      if (e.status === 400 || e.status === 404) none = e;
     }   // a network slip or a busy service: ask again
     if (d?.status === 'success' && d.output?.model_url) return d.output.model_url;
-    if (d && (['failed', 'cancelled', 'banned', 'expired', 'success'].includes(d.status))) throw Object.assign(new Error(`solid task ${d.status} ${d.error_code ?? ''}`), { over: true });
+    if (d && (['failed', 'cancelled', 'banned', 'expired'].includes(d.status))) throw Object.assign(new Error(`solid task ${d.status} ${d.error_code ?? ''}`), { over: true });
+    if (d?.status === 'success') none = new Error('solid task success, no model');
+    if (!none) since = 0;
+    else if (Date.now() - (since ||= Date.now()) > 30_000) throw Object.assign(none, { over: true });
     if (Date.now() + 4000 > until) return null;
     await new Promise((r) => setTimeout(r, 4000));
   }
@@ -59,13 +61,13 @@ const codeName = (secret, what, n) => `${createHmac('sha256', secret).update(wha
 // saves one: 'saved', 'taken' or 'failed'.
 export function orderBook({ seen, take }, secret, drawing) {
   const name = (line, n) => codeName(secret, `solid ${line}:${drawing}`, n);
-  // True when the line is there and it is this call's.
-  const write = async (line, n, what) => {
-    const me = randomUUID(), json = JSON.stringify({ ...what, me });
+  // True when the line is there and says this. It can be taken by this very call: saved, and the answer lost.
+  const write = async (line, n, what, same) => {
+    const json = JSON.stringify(what);
     for (let k = 0; k < 4; k++) {
       if (await take(name(line, n), json) === 'saved') return true;
-      const there = await seen(name(line, n)).catch(() => null);   // "taken" can be this very line, saved without the answer getting through
-      if (there) return there.me === me;
+      const there = await seen(name(line, n)).catch(() => null);
+      if (there) return same(there);
       await new Promise((r) => setTimeout(r, 400 * (k + 1)));
     }
     return false;
@@ -80,9 +82,12 @@ export function orderBook({ seen, take }, secret, drawing) {
       const [task, end] = await Promise.all([seen(name('task', n)), seen(name('end', n))]);
       return { n, open: order.open, task: task?.task, over: end?.over, day: end?.day, glb: end?.glb, asp: end?.asp };
     },
-    begin: (n, open) => write('order', n, { at: Date.now(), open }),
-    started: (n, task) => write('task', n, { task }),
-    ended: (n, how) => write('end', n, how),
+    // Only one call can begin order n. The tag is what the service's usage history shows it under.
+    begin: (n, open, tag) => { const me = randomUUID(); return write('order', n, { at: Date.now(), open, tag, me }, (l) => l.me === me); },
+    started: (n, task) => write('task', n, { task }, (l) => l.task === task),
+    ended: (n, how) => write('end', n, how, () => true),
+    // Before another order goes out beside one that has no number: false when it has one after all.
+    noNumber: (n) => write('task', n, { none: 1 }, (l) => !l.task),
   };
 }
 
