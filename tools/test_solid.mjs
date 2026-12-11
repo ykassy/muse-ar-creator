@@ -28,7 +28,7 @@ const drawing = png(128, 128, (x, y) => (Math.hypot(x - 64, y - 64) < 40 ? [230,
 
 // What the service returns: centred on its middle, the picture's side towards +X, no clips. Four
 // corners of a slab 0.4 deep (x), 1 tall (y) and 0.6 wide (z), with a nose that sticks out at +X.
-function serviceModel({ noise = 64, scale = 1 } = {}) {
+function serviceModel({ noise = 64, scale = 1, mirror = 1 } = {}) {
   const pos = [-0.2, -0.5, -0.3, 0.2, -0.5, 0.3, -0.2, 0.5, 0.3, 0.2, 0.5, -0.3, 0.35, 0.1, 0];
   const f = (a) => { const b = Buffer.alloc(a.length * 4); a.forEach((v, i) => b.writeFloatLE(v, i * 4)); return b; };
   const idx = Buffer.alloc(20); [0, 1, 2, 1, 3, 2, 1, 3, 4].forEach((v, i) => idx.writeUInt16LE(v, i * 2));
@@ -37,8 +37,8 @@ function serviceModel({ noise = 64, scale = 1 } = {}) {
   const parts = [f(pos), f([1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0]), f([0, 0, 1, 0, 0, 1, 1, 1, 0.5, 0.5]), idx, tex], views = [];
   let at = 0; const body = [];
   for (const p of parts) { views.push({ buffer: 0, byteOffset: at, byteLength: p.length }); const pad = Buffer.alloc((4 - p.length % 4) % 4); body.push(p, pad); at += p.length + pad.length; }
-  const json = { asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ children: [1], scale: [scale, scale, scale] }, { mesh: 0, translation: [3, 4, 5] }],
-    meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, material: 0 }] }], materials: [{ name: 'skin', pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+  const json = { asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ children: [1], scale: [scale, scale, scale * mirror] }, { mesh: 0, translation: [3, 4, 5] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, material: 0 }] }], materials: [{ name: 'tripo_material_1', pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
     textures: [{ source: 0 }], images: [{ bufferView: 4, mimeType: 'image/jpeg' }], buffers: [{ byteLength: at }], bufferViews: views,
     accessors: [{ bufferView: 0, componentType: 5126, count: 5, type: 'VEC3' }, { bufferView: 1, componentType: 5126, count: 5, type: 'VEC3' }, { bufferView: 2, componentType: 5126, count: 5, type: 'VEC2' }, { bufferView: 3, componentType: 5123, count: 9, type: 'SCALAR' }] };
   let j = Buffer.from(JSON.stringify(json)); j = Buffer.concat([j, Buffer.alloc((4 - j.length % 4) % 4, 32)]);
@@ -66,6 +66,16 @@ const encodePng = (w, h, px) => png(w, h, (x, y) => px.subarray((y * w + x) * 4,
   near(read(prim.attributes.NORMAL)[2], 1, 'the normals turn with it');
   assert.deepEqual(j.animations.map((a) => a.name), ['idle', 'happy', 'surprised', 'sad', 'angry', 'talk', 'dangle', 'land', 'zap']);
   assert.ok(j.nodes.some((n) => n.name === 'BlobShadow' && n.mesh === 1));
+  assert.doesNotMatch(glb.toString('latin1'), /tripo/i, 'the file does not name the service');
+  // leaning forward in `sad`, the toes stay on the floor
+  const sad = j.animations.find((a) => a.name === 'sad'), out = (node, path) => { const c = sad.channels.find((x) => x.target.node === node && x.target.path === path); return read(sad.samplers[c.sampler].output); };
+  const ty = out(1, 'translation').at(-2), q = out(1, 'rotation').slice(-4), lean = 2 * Math.asin(q[0]), [sx, sy] = out(2, 'scale').slice(-3);
+  assert.ok(lean > 0.2);
+  const toes = pos.flatMap((y, i) => (i % 3 === 1 && y < 0.05 ? [ty + y * sy * Math.cos(lean) - pos[i + 1] * sx * Math.sin(lean)] : []));
+  assert.ok(Math.min(...toes) > -0.01, `the toes are ${Math.min(...toes)} under the floor`);
+  // a mirrored part is turned right side out: the triangle's side and its normal agree as in the plain one
+  const side = (g) => { const o = open(g), pr = o.j.meshes[0].primitives[0], P = o.read(pr.attributes.POSITION), I = o.read(pr.indices), n = o.read(pr.attributes.NORMAL), v = (k) => P.slice(I[k] * 3, I[k] * 3 + 3), [a, b, c] = [v(0), v(1), v(2)], e = b.map((x, i) => x - a[i]), f = c.map((x, i) => x - a[i]); return Math.sign((e[1] * f[2] - e[2] * f[1]) * n[0] + (e[2] * f[0] - e[0] * f[2]) * n[1] + (e[0] * f[1] - e[1] * f[0]) * n[2]); };
+  assert.equal(side(dressSolid(serviceModel({ mirror: -1 }), { encodePng }).glb), side(glb));
   const w = read(prim.attributes.WEIGHTS_0); for (let i = 0; i < w.length; i += 4) assert.equal(w[i] + w[i + 1] + w[i + 2] + w[i + 3], 255);
   assert.equal(j.images[j.textures[j.materials[prim.material].pbrMetallicRoughness.baseColorTexture.index].source].mimeType, 'image/jpeg');
   const big = serviceModel({ noise: 1024 }), small = dressSolid(big, { encodePng, limit: 400_000 });
@@ -75,24 +85,25 @@ const encodePng = (w, h, px) => png(w, h, (x, y) => px.subarray((y * w + x) * 4,
 
 // ---- the tool ----
 const store = new Map(), made = [], pages = { art: [], publish: [] };
-let task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' }, credits_consumed: 7310001 }, refuse = null, storeDown = false, glbs = 0;
+let task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' }, credits_consumed: 7310001 }, refuse = null, storeDown = false, glbs = 0, model = () => new Response(serviceModel()), lost = false, atStart = null, atSave = null, atRead = null;
 const chat = (o) => Response.json({ choices: [{ message: { content: JSON.stringify(o) } }], usage: {} });
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
   if (u.startsWith('https://openapi.tripo3d.ai/v3/')) {
     assert.equal(init.headers.authorization, 'Bearer tsk_test');
-    if (init.method === 'POST') { if (refuse) return Response.json(refuse.body, { status: refuse.status }); const b = JSON.parse(init.body); made.push(b); return Response.json({ code: 0, data: { task_id: `task-${made.length}` } }); }
+    if (init.method === 'POST') { if (refuse) return Response.json(refuse.body, { status: refuse.status }); const b = JSON.parse(init.body); made.push(b); await atStart?.(); if (lost) throw new Error('connection reset'); return Response.json({ code: 0, data: { task_id: `task-${made.length}` } }); }
     const n = u.split('/').pop();
     // By the time anybody waits for a model its number is saved, so a call cut off here does not pay twice.
     assert.ok([...store.values()].some((v) => (v.match(/eyJ[\w-]+/g) || []).some((b) => Buffer.from(b, 'base64url').toString().includes(`"so":"${n}"`))), 'the number is not saved yet');
     return Response.json({ code: 0, data: { task_id: n, ...task } });
   }
-  if (u === 'https://cdn.service/model.glb') return new Response(serviceModel());
+  if (u === 'https://cdn.service/model.glb') return model();
   if (u.includes('/api/asset-store')) {
     const { name, base64, kind } = JSON.parse(init.body);
     if (storeDown && kind === 'glb') return new Response('{}', { status: 500 });
+    await atSave?.(name, base64);
     const key = name || `11111111-1111-4111-8111-${String(store.size).padStart(12, '0')}`;
-    if (store.has(key)) return new Response('{}', { status: 409 });
+    if (store.has(key)) { if (atSave) await nap(60); return new Response('{}', { status: 409 }); }
     store.set(key, Buffer.from(base64, 'base64').toString(kind === 'json' ? 'utf8' : 'latin1'));
     if (kind === 'glb') glbs++;
     return Response.json({ url: `http://store/ar-creator/${key}.${kind}` });
@@ -101,19 +112,21 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.endsWith('/images/generations') || u.endsWith('/images/edits')) return Response.json({ data: [{ b64_json: drawing }], usage: {} });
   if (u.endsWith('/chat/completions')) return init.body.includes('image_url') ? chat({ ok: true, score: 9, issues: [], fix: '' }) : chat({ title: 'Lantern', text: 'A light', color: '#ffaa00', effect: 'fire', name: 'Lumi', persona: 'Warm.', ip: '', action: 'hops' });
   const m = /(?:code\/|ar-creator\/)([A-Z0-9]+-\d{4}|[0-9a-f-]{36})\.json/.exec(u);
+  if (m) await atRead?.();
   if (m) return store.has(m[1]) ? new Response(store.get(m[1])) : new Response('{}', { status: 400 });
   return new Response('{}', { status: 404 });
 };
+const nap = (ms) => new Promise((r) => realTimeout(r, ms));
 let id = 0;
-const client = async (path) => {
+const client = async (path, from = null) => {
   const { POST } = await import(path);
   const rpc = async (method, params) => {
-    const res = await POST(new Request('http://localhost/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-forwarded-for': `10.0.0.${++id % 250}` }, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) }));
+    const res = await POST(new Request('http://localhost/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-forwarded-for': from || `10.0.0.${++id % 250}` }, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) }));
     const text = await res.text(), line = text.split('\n').find((l) => l.startsWith('data:'));
     return JSON.parse(line ? line.slice(5) : text).result;
   };
-  return { tools: async () => (await rpc('tools/list', {})).tools.map((t) => t.name),
-    call: async (name, args) => { const r = await rpc('tools/call', { name, arguments: args }); assert.ok(!r.isError, `${name}: ${r.content?.[0]?.text}`); const all = JSON.stringify(r); assert.doesNotMatch(all, /7310001|credit|クレジット|tripo3d|tsk_test|open sesame/i); return { ...r.structuredContent, said: r.content[0].text }; } };
+  return { tools: async () => { const { tools } = await rpc('tools/list', {}); assert.doesNotMatch(JSON.stringify(tools), /tripo/i); return tools.map((t) => t.name); },
+    call: async (name, args) => { const r = await rpc('tools/call', { name, arguments: args }); assert.ok(!r.isError, `${name}: ${r.content?.[0]?.text}`); const all = JSON.stringify(r); assert.doesNotMatch(all, /7310001|credit|クレジット|残高|balance|tripo|tsk_test|open sesame/i); return { ...r.structuredContent, said: r.content[0].text }; } };
 };
 
 // Without a key and a passphrase nothing is different from before.
@@ -176,26 +189,118 @@ storeDown = false;
 assert.equal((await call('make_solid', { card: slow.card })).solid, true);
 assert.equal(made.length, 2);
 
-// Failed: the semi-3D character can still be published.
+// A file that arrives broken, or cannot be read, is fetched again. The paid model is not thrown away.
+const broken = await compose('broken');
+model = () => new Response('<html>try later</html>');
+for (let k = 0; k < 3; k++) assert.equal((await call('make_solid', { card: broken.card, passphrase })).solidFailed, true);
+model = () => new Response(serviceModel());
+assert.equal((await call('make_solid', { card: broken.card, passphrase })).solid, true);
+assert.equal(made.length, 3);
+
+// Failed at the service: the semi-3D character can still be published.
 const three = await compose('three');
 task = { status: 'failed', error_code: 1 };
 const failed = await call('make_solid', { card: three.card, passphrase });
 assert.equal(failed.solidFailed, true);
-assert.equal(made.length, 3);
+assert.equal(made.length, 4);
 await call('publish_ar', { card: failed.card });
 assert.equal(pages.publish.at(-1).modelGlbUrl, three.glb);
-refuse = { status: 403, body: { code: 2010, message: 'not enough credit' } };
-assert.match((await call('make_solid', { card: failed.card, passphrase })).said, /did not work out/);
-refuse = null;
 
 // Four a day were asked for, so the fifth waits for tomorrow.
 task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
 const full = await call('make_solid', { card: failed.card, passphrase });
 assert.equal(full.dayIsFull, true);
-assert.equal(made.length, 3);
+assert.equal(made.length, 4);
 ahead += 86_400_000;
-const four = await compose('four');
+
+// Refused (no money left there, say) any number of times: nothing was made, so the day's number stays.
+const four = await call('start_create', { nickname: 'four', theme: '小さなランタン', agreed: true }).then((r) => call('compose_ar', { nickname: 'four', card: r.card }));
+refuse = { status: 403, body: { code: 2010, message: 'not enough credit' } };
+for (let k = 0; k < 6; k++) { const r = await call('make_solid', { card: four.card, passphrase }); assert.equal(r.solidFailed, true); assert.ok(!r.askBeforeAgain); }
+refuse = null;
 assert.equal((await call('make_solid', { card: four.card, passphrase })).solid, true);
+assert.equal(made.length, 5);
+
+// The order went out and its answer was lost: it may be paid for, so nobody orders again without asking.
+const five = await compose('five');
+lost = true;
+assert.equal((await call('make_solid', { card: five.card, passphrase })).askBeforeAgain, true);
+lost = false;
+assert.equal(made.length, 6);
+assert.equal((await call('make_solid', { card: five.card, passphrase })).askBeforeAgain, true);
+assert.equal(made.length, 6);
+assert.match(made.at(-1).external_task_id, /^[\w.:-]{1,64}$/);
+assert.ok(log.some((l) => l.includes('solid-failed') && l.includes(made.at(-1).external_task_id)), 'the log has the tag to look it up with');
+assert.equal((await call('make_solid', { card: five.card, passphrase, again: true })).solid, true);
+assert.equal(made.length, 7);
+
+// Two at the same moment, on an instance that did not make the character: one order.
+const other = await client('../api/mcp.js?other');
+ahead += 86_400_000;   // a fresh day, so that the limit is not what stops the second order
+const six = await compose('six');
+// the second is still reading the character when the first takes the job, and the store turns it away
+// while the first waits for its order
+atRead = atSave = async () => nap(100);
+atStart = async () => nap(800);
+const both = await Promise.all([0, 50].map((ms) => nap(ms).then(() => other.call('make_solid', { card: six.card, passphrase }))));
+atRead = atSave = atStart = null;
+assert.deepEqual(both.map((r) => !!r.solid).sort(), [false, true]);
+assert.equal(made.length, 8);
+
+// A change of spell while it is being made has to wait. One that slipped in just before is kept, and
+// so is the order.
+ahead += 86_400_000;
+const seven = await compose('seven');
+let during;
+atStart = async () => { during = await other.call('remix_ar', { card: seven.card, effect: 'light' }); };
+assert.equal((await call('make_solid', { card: seven.card, passphrase })).solid, true);
+assert.equal(during.composing, true);
+const eight = await compose('eight');
+let claimed, slip;
+const claim = new Promise((r) => { claimed = r; });
+atSave = async (name, b64) => { if (name && /"w":[1-9]/.test(Buffer.from(b64, 'base64').toString())) realTimeout(claimed, 5); else if (name && !slip.saved) { slip.saved = true; await claim; } };
+slip = { saved: false };
+const remixed = other.call('remix_ar', { card: eight.card, effect: 'light' });
+await nap(20);
+atStart = async () => { await remixed; };
+task = { status: 'running' };
+const waiting = await call('make_solid', { card: eight.card, passphrase });
+atSave = atStart = null;
+assert.equal(waiting.stillMaking, true);
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+const n = made.length;
+const late = await call('make_solid', { card: waiting.card });
+assert.equal(late.solid, true, 'the order was lost');
+assert.equal(made.length, n);
+await call('publish_ar', { card: late.card });
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'), 'the new spell was lost');
+
+// An order the service gave up on, asked about by two calls without the passphrase: no new order.
+const nine = await compose('nine');
+task = { status: 'running' };
+const open9 = await call('make_solid', { card: nine.card, passphrase });
+task = { status: 'failed' };
+const before = made.length;
+let over, held = false;
+const ended = new Promise((r) => { over = r; });
+atSave = async (name) => { if (name && !held) { held = true; await ended; } };   // this one read "being made", and gets its turn when that is no longer so
+const behind = other.call('make_solid', { card: open9.card });
+while (!held) await nap(5);
+assert.equal((await call('make_solid', { card: open9.card })).solidFailed, true);
+over();
+assert.equal((await behind).needsPassphrase, true);
+atSave = null;
+assert.equal(made.length, before);
+
+// Strangers without the passphrase cannot use up the turns of those who have it.
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+const stranger = await client('../api/mcp.js?on', '203.0.113.9');
+const ten = await compose('ten');
+let stopped = 0;
+for (let k = 0; k < 60; k++) await stranger.call('make_solid', { passphrase: `guess ${k}` }).catch(() => { stopped++; });
+assert.ok(stopped > 30, 'guessing is cut off');
+assert.equal((await stranger.call('make_solid', { card: ten.card, passphrase })).solid, true);
+
 assert.ok(!log.some((l) => /open sesame|tsk_test/.test(l)), 'neither the passphrase nor the key is logged');
 
 print('solid checks passed');

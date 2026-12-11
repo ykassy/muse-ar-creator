@@ -9,7 +9,7 @@ import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypt
 import { inflateSync, deflateSync } from 'node:zlib';
 import { z } from 'zod';
 import { buildFittingGlb } from './glb.mjs';
-import { startSolid, waitSolid, takeTicket, dressSolid } from './solid.mjs';
+import { startSolid, waitSolid, takeTicket, today, dressSolid } from './solid.mjs';
 import { findViews, ownArt } from './sheet.mjs';
 import { normAns, answerForms } from './answers.mjs';
 import { parseSamText, decodeOneBitMask } from './sam.mjs';
@@ -24,7 +24,7 @@ const HACKARS_API_KEY = process.env['HACKARS_API_KEY'] || '';
 // A solid 3D model instead of the semi-3D one (solid.mjs). The service's terms do not let a product
 // offer its generation to other people without its written permission, so this is for HACK IT's own
 // people: the tool does not exist until both a key and a passphrase (8 characters or more) are set.
-const SOLID_KEY = process.env.TRIPO_API_KEY || '', SOLID_CODE = (process.env.SOLID_CODE || '').trim();
+const SOLID_KEY = (process.env.TRIPO_API_KEY || '').trim(), SOLID_CODE = (process.env.SOLID_CODE || '').trim();
 const SOLID_DAILY = Number(process.env.SOLID_DAILY || 10);   // models a day, everyone together
 const SOLID_ON = !!(SOLID_KEY && SOLID_CODE.length >= 8 && SOLID_DAILY > 0);
 const HACKARS_API_URL = process.env.HACKARS_API_URL || 'https://hackar-s.com/api/project-create';
@@ -129,6 +129,7 @@ async function claimWork(u) {
     if (r === 'failed') { await pause(250 * (k + 1)); continue; }
     let c;
     try { c = await newestState(u.ownerId, next); } catch { await pause(250 * (k + 1)); continue; }
+    if (u.holding) return 'busy';   // another call on this same instance, which shares u, got there first
     if (c && !c.keep) applyState(u, c); else { u.seq = next; u.working = 0; }
     if (stillWorking(u)) return 'busy';
   }
@@ -2061,15 +2062,16 @@ function buildServer() {
   // ---- 立体にする（社内用）：compose の絵から本物の3Dを作り、半立体と入れ替える ----
   if (SOLID_ON) server.registerTool('make_solid', {
     title: '立体にする（社内用）',
-    description: 'compose_ar で作ったキャラを、半立体から、後ろや横まで形のある立体の3Dモデルに作り直す。HACK IT の社内用で、合言葉が要る。ユーザーが自分から「立体で」「Tripoで」「本物の3Dで」と言ったときだけ、compose_ar のあと・publish_ar の前に呼ぶ（こちらから勧めない）。絵は外部の3D生成サービスに送られるので、呼ぶ前に一言伝える。1〜3分かかる。stillMaking が返ったら、同じ card でもう一度呼ぶ（続きから待つだけで、作り直しにはならない）。できたら publish_ar で公開する。公開済みのキャラを立体にしたときは、新しいリンクになる。',
+    description: 'compose_ar で作ったキャラを、半立体から、後ろや横まで形のある立体の3Dモデルに作り直す。HACK IT の社内用で、合言葉が要る。ユーザーが自分から「立体にして」「本物の3Dで」と言ったときだけ、compose_ar のあと・publish_ar の前に呼ぶ（こちらから勧めない）。絵は外部の3D生成サービスに送られるので、呼ぶ前に一言伝える。1〜3分かかる。stillMaking が返ったら、同じ card と合言葉でもう一度呼ぶ（続きから待つだけで、作り直しにはならない）。できたら publish_ar で公開する。公開済みのキャラを立体にしたときは、新しいリンクになる。',
     inputSchema: {
       nickname: nickArg,
       passphrase: z.string().max(100).optional().describe('ユーザーが言った社内の合言葉。分からなければユーザーに聞く。あなたが推測して入れない'),
       undo: z.boolean().optional().describe('ユーザーが「半立体に戻して」と言ったときだけ true'),
+      again: z.boolean().optional().describe('askBeforeAgain が返り、ユーザーが「もう1体作っていい」とはっきり言ったときだけ true'),
       card: cardArg,
     },
     annotations: { title: '立体にする（社内用）', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  }, async ({ nickname, passphrase, undo, card }) => {
+  }, async ({ nickname, passphrase, undo, again, card }) => {
     const t0 = Date.now();
     const u = await getU(nickname, card);
     if (u.badCard) return badCardReply(u);
@@ -2086,7 +2088,8 @@ function buildServer() {
     const done = () => say('立体にできたよ！後ろや横からも見られる3Dモデルになったよ。このまま publish_ar で公開してね。「半立体に戻して」と言えば戻せるよ。', 'It is solid now: a 3D model with a real back and sides. Publish it with publish_ar. Say "back to semi-3D" to undo.', { solid: true, glb: readTok(u.arTok)?.g || null });
     if (first.sd) swap({ ...first, g: first.sd[0], asp: first.sd[1], sg: [first.g, first.asp], sd: undefined });   // it was made before: no need to make it again
     if (first.sg || first.sd) return done();
-    if (!first.so && !sameText(passphrase, SOLID_CODE)) return say('立体にするのは社内用だよ。合言葉が合わなかったので、何も変えていないよ。半立体のままなら、そのまま publish_ar で公開できるよ。', 'Solid models are for HACK IT staff only. The passphrase did not match, so nothing changed. The semi-3D character can still be published with publish_ar.', { needsPassphrase: true });
+    const noEntry = () => say('立体にするのは社内用だよ。合言葉が合わなかったので、何も変えていないよ。半立体のままなら、そのまま publish_ar で公開できるよ。', 'Solid models are for HACK IT staff only. The passphrase did not match, so nothing changed. The semi-3D character can still be published with publish_ar.', { needsPassphrase: true });
+    if (!first.so && !sameText(passphrase, SOLID_CODE)) return noEntry();
     const claim = await claimWork(u);
     if (claim !== 'claimed') return claim === 'busy' ? busyReply(u, 'make_solid') : retryReply();
     let p = readTok(u.arTok) || {};   // the claim may have brought in a call that finished meanwhile
@@ -2094,22 +2097,26 @@ function buildServer() {
     try {
       if (p.sg) { releaseWork(u); return done(); }
       if (!p.so) {
+        if (!sameText(passphrase, SOLID_CODE)) { releaseWork(u); return noEntry(); }   // the model this call came for is gone
+        if (p.sq && !again) { releaseWork(u); return say('前に頼んだ分の返事が届かなかったので、もう1体できているかもしれないよ。いま作り直すと2体目になるので、ユーザーに聞いてね。作り直すなら again を true にして呼んでね。半立体のままなら、そのまま publish_ar で公開できるよ。', 'No answer came back last time, so one may already have been made. Making it now may make a second one: ask the user first, then call again with again: true. The semi-3D one can be published with publish_ar.', { solid: false, askBeforeAgain: true }); }
         const art = p.cu || p.f?.neutral;
         if (!art || !p.g) { releaseWork(u); return say('このキャラは元の絵が残っていないので、立体にできなかったよ。半立体のまま公開できるよ。', 'The picture of this character is not stored, so it cannot be made solid. The semi-3D one can be published.', { solid: false }); }
-        const ticket = await takeTicket((name) => saveName(name, '{"solid model":"one"}'), SECRET, SOLID_DAILY);
+        const day = today();
+        const ticket = p.tk === day ? 'saved' : await takeTicket({ seen: (name) => readVersion(`${PLAY_JSON_BASE}code/${name}.json?v=${Date.now()}`), take: (name) => saveName(name, '{"solid model":"one"}') }, SECRET, SOLID_DAILY, day);
         console.log('[AR] solid-ticket', JSON.stringify({ ticket }));
         if (ticket !== 'saved') { releaseWork(u); return ticket === 'full' ? say('今日の分の立体は、もう作り終わったよ。明日また作れるよ。半立体のままなら、いま公開できるよ。', 'Today\'s solid models are all used up. Try again tomorrow, or publish the semi-3D one now.', { solid: false, dayIsFull: true }) : retryReply(); }
-        keep({ so: await startSolid(art, SOLID_KEY) });
+        const tag = `ar-${u.arId}-${t0}`;
+        try { keep({ so: await startSolid(art, SOLID_KEY, tag), sq: undefined, tk: undefined }); }
+        catch (e) { keep(e.refused ? { tk: day } : { sq: 1, tk: undefined }); throw Object.assign(e, { tag }); }   // refused: the day's ticket is still good
+        console.log('[AR] solid-started', JSON.stringify({ task: p.so, tag }));
         await packCard(u);   // saved at once: a reply lost from here on goes back to this model instead of paying for another
+        if (readTok(u.arTok)?.so !== p.so) { const { so } = p; p = readTok(u.arTok) || p; keep({ so }); await packCard(u); }   // a change of spell was saved in between
       }
       const modelUrl = await waitSolid(p.so, SOLID_KEY, t0 + 120_000);
-      if (!modelUrl) { releaseWork(u); return say('立体はまだ作っている途中だよ。30秒ほど待って、同じ card でもう一度 make_solid を呼んでね。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card. It goes on from here.', { stillMaking: true }); }
+      if (!modelUrl) { releaseWork(u); return say('立体はまだ作っている途中だよ。30秒ほど待って、同じ card と合言葉でもう一度 make_solid を呼んでね。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card and passphrase. It goes on from here.', { stillMaking: true }); }
       const r = await fetch(modelUrl, { signal: AbortSignal.timeout(20_000) });
       if (!r.ok) throw new Error('model download ' + r.status);
-      const raw = Buffer.from(await r.arrayBuffer());
-      let built;
-      try { built = dressSolid(raw, { encodePng }); } catch (e) { throw Object.assign(e, { over: true }); }   // it would fail the same way again
-      const { glb, aspect } = built;
+      const { glb, aspect } = dressSolid(Buffer.from(await r.arrayBuffer()), { encodePng });
       const url = await storeAsset('glb', glb) || await storeAsset('glb', glb);
       if (!url) throw new Error('the model could not be stored');
       const { so, ...rest } = p;
@@ -2118,10 +2125,14 @@ function buildServer() {
       console.log('[AR] solid-done', JSON.stringify({ nickname: u.nickname, bytes: glb.length, ms: Date.now() - t0 }));
       return done();
     } catch (e) {
-      console.log('[AR] solid-failed', JSON.stringify({ error: String(e?.message || e), started: !!p.so, ms: Date.now() - t0 }));
-      if (e?.over) keep({ so: undefined });   // there will be no model. Anything else can go on from the same one
+      console.log('[AR] solid-failed', JSON.stringify({ error: String(e?.message || e), task: p.so, tag: e?.tag, ms: Date.now() - t0 }));
+      if (e?.over) keep({ so: undefined });   // the service says there will be no model. After anything else the paid one is still there
       releaseWork(u);
-      return say(`立体がうまくできなかったよ。${e?.code === 2010 ? '（3D生成サービスの残高が足りないみたい。管理している人に伝えてね）' : ''}${p.so ? '少し待って、同じ card でもう一度 make_solid を呼ぶと、続きから進めるよ。' : 'もう一度頼むか、'}半立体のままなら、そのまま publish_ar で公開できるよ。`, `The solid model did not work out. ${p.so ? 'Call make_solid again with the same card in a moment to go on from here, or publish' : 'Ask again, or publish'} the semi-3D one with publish_ar.`, { solid: false, solidFailed: true });
+      const [ja, en] = p.so ? ['少し待って、同じ card と合言葉でもう一度 make_solid を呼ぶと、続きから進めるよ。続くようなら、管理している人に伝えてね。', 'Call make_solid again with the same card and passphrase in a moment to go on from here. If it keeps happening, tell the person in charge.']
+        : p.sq ? ['頼んだ返事が届かなかったので、できているかどうか分からないよ。作り直すと2体目になるかもしれないから、ユーザーに聞いてね。', 'No answer came back, so it may or may not have been made. Making it again may make a second one: ask the user first.']
+        : e?.over ? ['もう一度頼むこともできるよ。', 'You can ask again.']
+        : ['いまは立体を作れないみたい。少し待ってもだめなら、管理している人に伝えてね。', 'Solid models cannot be made right now. If it is still so in a while, tell the person in charge.'];
+      return say(`立体がうまくできなかったよ。${ja}半立体のままなら、そのまま publish_ar で公開できるよ。`, `The solid model did not work out. ${en} The semi-3D one can be published with publish_ar.`, { solid: false, solidFailed: true, ...(p.sq ? { askBeforeAgain: true } : {}) });
     }
   });
 
@@ -2137,11 +2148,12 @@ function buildServer() {
   }, async ({ nickname, effect, card }) => {
     const u = await getU(nickname, card);
     if (u.badCard) return badCardReply(u);
+    if (stillWorking(u)) return busyReply(u, 'remix_ar');   // what is being made would put the old spell back
     if (!u.arTok) return { content: [{ type: 'text', text: 'まだARができてないみたい。先に compose_ar で組み立ててね。' }], structuredContent: { needsCompose: true, card: await packCard(u) } };
     const p = readTok(u.arTok) || {};
     const ef = effect || p.e || 'lightning';
     const arId = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0');
-    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, um: p.um, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, cu: p.cu, so: p.so, sg: p.sg, sd: p.sd, nm: p.nm, ps: p.ps, lg: p.lg });
+    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, um: p.um, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, cu: p.cu, so: p.so, sq: p.sq, tk: p.tk, sg: p.sg, sd: p.sd, nm: p.nm, ps: p.ps, lg: p.lg });
     u.arTok = arTok; u.arId = arId; u.hackarsUrl = null; u.hackarsProjectId = null; u.certTok = null; u.composedAt = Date.now();
     const text = `変えたよ！魔法：${spellOf(ef).label}\nこのまま publish_ar で新しい公開リンクを出すね。`;
     return { content: [{ type: 'text', text }], structuredContent: { title: p.ti, effect: ef, card: await packCard(u) } };
@@ -2306,7 +2318,8 @@ async function overLimit(request) {
   for (const m of calls) {
     const name = m.params.name, [perIp, all] = COSTLY[name];
     const paused = process.env.AR_PAUSED === '1';
-    if (paused || !allow(`${name}:${ip}`, perIp) || !allow(`${name}:*`, all)) {
+    const staff = SOLID_ON && name === 'make_solid' && sameText(m.params.arguments?.passphrase, SOLID_CODE);   // has a daily limit of its own; strangers must not use up its turns
+    if (paused || (!staff && (!allow(`${name}:${ip}`, perIp) || !allow(`${name}:*`, all)))) {
       console.log('[AR] limited', JSON.stringify({ tool: name, paused }));
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: m.id ?? null, result: { content: [{ type: 'text', text: paused ? 'いまAR作りはお休み中だよ。また少しあとで試してね。' : 'いま混み合っているみたい。少し時間をおいて、もう一度試してね。' }], isError: true } }), { status: 200, headers: { 'content-type': 'application/json' } });
     }

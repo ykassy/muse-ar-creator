@@ -9,23 +9,25 @@ import { FIG_H, MAX_GLB_BYTES, rigWeights, rigNodes, rigBinds, clipAnimations, b
 const API = 'https://openapi.tripo3d.ai/v3';
 const MAX_WIDTH = 1.2;   // metres. A long low thing keeps its shape but does not fill the room
 
-async function api(path, key, body) {
+async function api(path, key, body, wait = 20_000) {
   const r = await fetch(API + path, {
     method: body ? 'POST' : 'GET',
     headers: { authorization: `Bearer ${key}`, ...(body ? { 'content-type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(wait),
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.code !== 0) throw Object.assign(new Error(`solid api ${r.status}/${j.code ?? '-'}: ${String(j.message || '').slice(0, 160)}`), { status: r.status, code: j.code });
   return j.data || {};
 }
-// Never repeat this call for the same picture: each one that gets through is paid for.
-export async function startSolid(imageUrl, key) {
+// Never repeat this call for the same picture: each one that gets through is paid for. An error with
+// `refused` means nothing was started. After any other error it may have been, and only the tag, which
+// the service's usage history shows, can tell.
+export async function startSolid(imageUrl, key, tag) {
   const d = await api('/generation/image-to-model', key, {
-    input: imageUrl, model: 'v3.1-20260211', face_limit: 20000, texture: true, pbr: true, texture_quality: 'standard',
+    input: imageUrl, external_task_id: tag, model: 'v3.1-20260211', face_limit: 20000, texture: true, pbr: true, texture_quality: 'standard',
     orientation: 'align_image', export_orientation: '+x',   // the side seen in the picture faces +X; dressSolid turns it to the viewer
-  });
+  }, 60_000).catch((e) => { throw Object.assign(e, { refused: e.status >= 400 && e.status < 500 }); });
   if (!d.task_id) throw new Error('solid api: no task id');
   return String(d.task_id);
 }
@@ -47,11 +49,15 @@ export async function waitSolid(taskId, key, until) {
 }
 
 // A day's number of solid models is counted with write-once names in the asset store, so every
-// server instance sees the same count. `take` saves a name: 'saved', 'taken' or 'failed'.
-export async function takeTicket(take, secret, max, day = new Date(Date.now()).toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })) {
+// server instance sees the same count. `take` saves a name: 'saved', 'taken' or 'failed'. `seen` looks
+// first, because the store takes only so many writes a minute and other people's characters need them.
+export const today = () => new Date(Date.now()).toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' });
+export async function takeTicket({ seen, take }, secret, max, day = today()) {
   const name = createHmac('sha256', secret).update(`solid:${day}`).digest('hex').slice(0, 12).toUpperCase();
   for (let n = 1; n <= max; n++) {
-    const r = await take(`${name}-${String(n).padStart(4, '0')}`);
+    const one = `${name}-${String(n).padStart(4, '0')}`;
+    if (await seen(one)) continue;
+    const r = await take(one);
     if (r !== 'taken') return r;   // 'failed' does not start one: a count that cannot be kept is not a limit
   }
   return 'full';
@@ -76,7 +82,7 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
   if (glb.length < 20 || glb.toString('latin1', 0, 4) !== 'glTF') throw new Error('not a glb');
   const jsonLen = glb.readUInt32LE(12), src = JSON.parse(glb.toString('utf-8', 20, 20 + jsonLen));
   const bin = glb.subarray(20 + jsonLen + 8);
-  const unknown = (src.extensionsRequired || []).filter((e) => !/^KHR_(materials_|texture_transform)/.test(e));
+  const unknown = (src.extensionsRequired || []).filter((e) => !/^(KHR_(materials_|texture_transform)|EXT_texture_webp)/.test(e));
   if (unknown.length) throw new Error('cannot read ' + unknown.join(', '));
   const SIZE = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
   const READ = { 5126: [4, 'readFloatLE', 1], 5125: [4, 'readUInt32LE', 1], 5123: [2, 'readUInt16LE', 65535], 5121: [1, 'readUInt8', 255] };
@@ -92,7 +98,7 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
   // every mesh in the scene, in world space, turned so that the picture's side (+X) faces the viewer (+Z)
   const parts = [], lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   const walk = (i, parent) => {
-    const node = src.nodes[i], m = times(parent, nodeMatrix(node)), q = normalMatrix(m);
+    const node = src.nodes[i], m = times(parent, nodeMatrix(node)), q = normalMatrix(m), mirrored = m[0] * q[0] + m[1] * q[1] + m[2] * q[2] < 0;
     for (const prim of node.mesh === undefined ? [] : src.meshes[node.mesh].primitives) {
       if ((prim.mode ?? 4) !== 4 || prim.attributes.POSITION === undefined) continue;
       const pos = values(prim.attributes.POSITION), nor = prim.attributes.NORMAL === undefined ? null : values(prim.attributes.NORMAL);
@@ -102,11 +108,13 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
         for (let c = 0; c < 3; c++) { pos[k + c] = w[c]; if (w[c] < lo[c]) lo[c] = w[c]; if (w[c] > hi[c]) hi[c] = w[c]; }
         if (!nor) continue;
         const [a, b, d] = [nor[k], nor[k + 1], nor[k + 2]];
-        const t = [-(q[2] * a + q[5] * b + q[8] * d), q[1] * a + q[4] * b + q[7] * d, q[0] * a + q[3] * b + q[6] * d], l = Math.hypot(...t) || 1;
+        const t = [-(q[2] * a + q[5] * b + q[8] * d), q[1] * a + q[4] * b + q[7] * d, q[0] * a + q[3] * b + q[6] * d], l = (Math.hypot(...t) || 1) * (mirrored ? -1 : 1);
         for (let c = 0; c < 3; c++) nor[k + c] = t[c] / l;
       }
       const idx = prim.indices === undefined ? Array.from({ length: pos.length / 3 }, (_, k) => k) : values(prim.indices);
-      parts.push({ pos, nor, uv: prim.attributes.TEXCOORD_0 === undefined ? null : values(prim.attributes.TEXCOORD_0), idx, material: prim.material });
+      if (mirrored) for (let k = 0; k + 2 < idx.length; k += 3) [idx[k + 1], idx[k + 2]] = [idx[k + 2], idx[k + 1]];   // or its inside would show
+      const skin = ['TEXCOORD_0', 'TEXCOORD_1', 'COLOR_0'].filter((a) => prim.attributes[a] !== undefined).map((a) => [a, src.accessors[prim.attributes[a]].type, values(prim.attributes[a])]);
+      parts.push({ pos, nor, skin, idx, material: prim.material });
     }
     for (const c of node.children || []) walk(c, m);
   };
@@ -117,8 +125,10 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
   // stands on the floor, centred, as tall as a semi-3D character
   const wide = Math.max(hi[0] - lo[0], hi[2] - lo[2]);
   const s = Math.min(FIG_H / tall, MAX_WIDTH / wide), H = tall * s, cx = (lo[0] + hi[0]) / 2, cz = (lo[2] + hi[2]) / 2;
+  let foot = 0;   // the part of the base that would go through the floor in the deepest lean (14 degrees, squashed)
   for (const { pos } of parts) for (let k = 0; k < pos.length; k += 3) {
     pos[k] = (pos[k] - cx) * s; pos[k + 1] = (pos[k + 1] - lo[1]) * s; pos[k + 2] = (pos[k + 2] - cz) * s;
+    foot = Math.max(foot, pos[k + 2] - 2.8 * pos[k + 1]);
   }
 
   const images = (src.images || []).map((im) => {
@@ -149,7 +159,7 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
       }
       const attributes = { POSITION: acc(f32(p.pos), 'VEC3', 5126, count, box.map((b) => b[0]), box.map((b) => b[1])) };
       if (p.nor) attributes.NORMAL = acc(f32(p.nor), 'VEC3', 5126, count);
-      if (p.uv) attributes.TEXCOORD_0 = acc(f32(p.uv), 'VEC2', 5126, count);
+      for (const [a, type, v] of p.skin) attributes[a] = acc(f32(v), type, 5126, count);
       attributes.JOINTS_0 = acc(joints, 'VEC4', 5121, count);
       attributes.WEIGHTS_0 = acc(weights, 'VEC4', 5121, count);
       accessors[attributes.WEIGHTS_0].normalized = true;
@@ -160,9 +170,9 @@ export function dressSolid(glb, { encodePng, name = 'character', limit = MAX_GLB
     const floor = acc(f32([-sx, 0.003, -sz, sx, 0.003, -sz, sx, 0.003, sz, -sx, 0.003, sz]), 'VEC3', 5126, 4, [-sx, 0.003, -sz], [sx, 0.003, sz]);
     const up = acc(f32([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 'VEC3', 5126, 4), corners = acc(f32([0, 0, 1, 0, 1, 1, 0, 1]), 'VEC2', 5126, 4);
     const square = acc(u32([0, 2, 1, 0, 3, 2]), 'SCALAR', 5125, 6);
-    const inverseBindMatrices = rigBinds(w, H), animations = clipAnimations(w, H);
+    const inverseBindMatrices = rigBinds(w, H), animations = clipAnimations(w, H, foot);
     const outImages = [...pics, { mimeType: 'image/png', data: blobShadowPng(encodePng) }].map((im) => { bufferViews.push(addBuf(im.data)); return { mimeType: im.mimeType, bufferView: bufferViews.length - 1 }; });
-    const textures = [...(src.textures || []), { source: pics.length }], materials = [...(src.materials || []), {
+    const textures = [...(src.textures || []), { source: pics.length }], materials = [...(src.materials || []).map((m, i) => ({ ...m, name: `solid_${i}` })), {
       name: 'BlobShadow', pbrMetallicRoughness: { baseColorTexture: { index: textures.length - 1 }, baseColorFactor: [0, 0, 0, 1], roughnessFactor: 1, metallicFactor: 0 }, alphaMode: 'BLEND', doubleSided: true }];
     return w.finish({
       asset: { version: '2.0', generator: 'MOSHI MOSHI solid.mjs' }, scene: 0, scenes: [{ nodes: [0] }], nodes: rigNodes(name, H),
