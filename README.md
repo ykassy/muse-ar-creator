@@ -104,6 +104,7 @@ flowchart LR
 | `compose_ar` | Muse Spark composition (incl. name/persona/spell) + Muse Image artwork + face variants, builds and stores the semi-3D GLB |
 | `publish_ar` | Creates the real HACKAR:S project (GLB + Ultra spell + Hand Play + expressions) and returns the hackar-s.com URL — the only deliverable URL. Refuses a failed drawing or someone else's IP until `confirmed: true` |
 | `remix_ar` | Same character, different spell; then publish again |
+| `make_solid` | Off by default, for our own staff. Sends the cut-out to an outside image-to-3D service, then dresses the model that comes back like a semi-3D character (`api/solid.mjs`: on the floor, facing the viewer, the same nine clips and floor shadow) and swaps it in; then publish again. "Back to semi-3D" undoes it |
 | `issue_certificate` | Issues the certificate page (one per creator) with model usage and the work's URL |
 | `make_play` | Muse Spark writes a quiz, riddles and a stamp rally hosted by the published character, from the session or from just its hackar-s.com link; stored at hackar-s.com/play/<id>, plus a short **join code** (e.g. `SUNNY-4821`) |
 | `play_rally` | The visitor side, inside Muse: say the join code, say where you are, answer the character's question — Muse checks it and hands out the stamp. Answers are stored as salted hashes, so a normal reply never shows them up front. This is not a secrecy guarantee: quiz choices are public, so a hash can be matched against them. Progress is a signed token that detects tampering; the spot is self-reported, so it does not prove a visit. Clear every spot and the character's AR link arrives |
@@ -116,6 +117,7 @@ Environment variables (Vercel project settings):
 - `CARD_SECRET` — HMAC secret for the signed card / page tokens. **Required**: the server refuses to start without it.
 - `PUBLIC_BASE_URL` — public origin of this deployment, e.g. `https://hackathon-ar-creator.vercel.app`.
 - `HACKARS_API_KEY` — API key for the HACKAR:S project-create / asset-store endpoints.
+- `TRIPO_API_KEY`, `SOLID_CODE`, `SOLID_DAILY` — optional, for `make_solid`. The tool does not exist until both the key and a passphrase of 8 characters or more are set. `SOLID_DAILY` is how many solid models can be made in a day, everyone together (10 if unset).
 
 ## What this repository does and does not contain
 

@@ -11,7 +11,7 @@
 // No dependencies: the caller passes its PNG encoder (mcp.js has one).
 
 const FPS = 24;
-const FIG_H = 0.578;
+export const FIG_H = 0.578;
 
 // ---------- easing + timelines (same key schema as the Blender build) ----------
 const EASE = {
@@ -548,6 +548,107 @@ function quatMul(q1, q2) { // q1 * q2
           w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2];
 }
 
+// ---------- shared with solid.mjs: a solid model moves and stands like a semi-3D one ----------
+// 3 joints by height: legs -> belly -> head
+export function rigWeights(wy, H) {
+  const J = 0.012 * H;
+  const sHip = smoothstep(0.50 * H - 1.6 * J, 0.50 * H + 1.6 * J, wy);
+  const wh = smoothstep(0.55 * H, 0.75 * H, wy);
+  return [1 - sHip, Math.max(0, sHip - wh), wh, 0];
+}
+// nodes 0-6: root, rig, legs, belly, head, BlobShadow, the figure itself
+export const rigNodes = (name, H) => [
+  { name: name + '_root', children: [1, 5] },
+  { name: name + '_rig', children: [2, 6] },
+  { name: 'legs', translation: [0, 0, 0], children: [3] },
+  { name: 'belly', translation: [0, 0.50 * H, 0], children: [4] },
+  { name: 'head', translation: [0, 0.14 * H, 0] },
+  { name: 'BlobShadow', mesh: 1 },
+  { name, mesh: 0, skin: 0 },
+];
+// inverse bind matrices: joints at (0,0,0), (0,0.50H,0), (0,0.64H,0) world
+export function rigBinds({ acc, f32 }, H) {
+  const ibm = [];
+  for (const jy of [0, 0.50 * H, 0.64 * H]) ibm.push(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -jy, 0, 1);
+  return acc(f32(ibm), 'MAT4', 5126, 3);
+}
+export function clipAnimations({ acc, f32 }, H) {
+  const animations = [];
+  for (const [clipName, clip] of Object.entries(makeClips())) {
+    const frames = Math.floor(clip.dur * FPS) + 1;
+    const times = [], rigT = [], rigR = [], legsS = [], bellyS = [], headS = [], legsR = [];
+    for (let f = 0; f < frames; f++) {
+      const t = f / FPS, v = sampleKeys(clip.keys, t);
+      times.push(t);
+      rigT.push(v.posX * H, v.posZ * H, 0);
+      const qYaw = quatAxisAngle(0, 1, 0, v.rotZ);
+      const qPitch = quatAxisAngle(1, 0, 0, v.rotX - 90);
+      rigR.push(...quatMul(qYaw, qPitch));
+      for (const [arr, sy] of [[legsS, v.feet], [bellyS, v.belly], [headS, v.head]]) {
+        const sx = 1 / Math.sqrt(sy); arr.push(sx, sy, sx);
+      }
+      legsR.push(...quatAxisAngle(1, 0, 0, v.legSwing));
+    }
+    const samplers = [], channels = [];
+    const samp = (arr, type, target, path) => {
+      const input = acc(f32(times), 'SCALAR', 5126, frames, [0], [clip.dur]);
+      const output = acc(f32(arr), type, 5126, frames);
+      samplers.push({ input, output, interpolation: 'LINEAR' });
+      channels.push({ sampler: samplers.length - 1, target: { node: target, path } });
+    };
+    samp(rigT, 'VEC3', 1, 'translation');
+    samp(rigR, 'VEC4', 1, 'rotation');
+    samp(legsS, 'VEC3', 2, 'scale');
+    samp(legsR, 'VEC4', 2, 'rotation');
+    samp(bellyS, 'VEC3', 3, 'scale');
+    samp(headS, 'VEC3', 4, 'scale');
+    animations.push({ name: clipName, samplers, channels });
+  }
+  return animations;
+}
+export function blobShadowPng(encodePng) {
+  const S = 256, blobRgba = new Uint8Array(S * S * 4);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const dx = (x - S / 2) / (S / 2), dy = (y - S / 2) / (S / 2);
+    const r = Math.sqrt(dx * dx + dy * dy);
+    const a = Math.pow(Math.max(0, 1 - r), 2) * 0.62;
+    const di = (y * S + x) * 4;
+    blobRgba[di + 3] = Math.round(a * 255);
+  }
+  return encodePng(S, S, Buffer.from(blobRgba));
+}
+export function glbWriter() {
+  const binParts = [], bufferViews = [], accessors = [];
+  let binLen = 0;
+  const addBuf = (buf) => {
+    const pad = (4 - (binLen % 4)) % 4;
+    if (pad) { binParts.push(Buffer.alloc(pad)); binLen += pad; }
+    const off = binLen;
+    binParts.push(buf); binLen += buf.length;
+    return { buffer: 0, byteOffset: off, byteLength: buf.length };
+  };
+  const f32 = (arr) => { const b = Buffer.alloc(arr.length * 4); arr.forEach((v, i) => b.writeFloatLE(v, i * 4)); return b; };
+  const u16 = (arr) => { const b = Buffer.alloc(arr.length * 2); arr.forEach((v, i) => b.writeUInt16LE(v, i * 2)); return b; };
+  const u32 = (arr) => { const b = Buffer.alloc(arr.length * 4); arr.forEach((v, i) => b.writeUInt32LE(v >>> 0, i * 4)); return b; };
+  const acc = (buf, type, comp, count, min, max) => {
+    bufferViews.push(addBuf(buf));
+    const a = { bufferView: bufferViews.length - 1, componentType: comp, count, type };
+    if (min) a.min = min; if (max) a.max = max;
+    accessors.push(a); return accessors.length - 1;
+  };
+  const finish = (gltf) => {
+    const jsonBuf = Buffer.from(JSON.stringify({ ...gltf, buffers: [{ byteLength: binLen }] }), 'utf-8');
+    const jsonPad = (4 - (jsonBuf.length % 4)) % 4;
+    const head = Buffer.alloc(12 + 8);
+    head.write('glTF', 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(12 + 8 + jsonBuf.length + jsonPad + 8 + binLen, 8);
+    head.writeUInt32LE(jsonBuf.length + jsonPad, 12); head.write('JSON', 16);
+    const binHead = Buffer.alloc(8);
+    binHead.writeUInt32LE(binLen, 0); binHead.write('BIN\0', 4);
+    return Buffer.concat([head, jsonBuf, Buffer.alloc(jsonPad, 0x20), binHead, ...binParts]);
+  };
+  return { addBuf, f32, u16, u32, bufferViews, accessors, acc, finish };
+}
+
 const DBG = typeof process !== 'undefined' && process.env && process.env.GLB_DEBUG;
 // The asset store takes about 4.5 MB of base64, so a GLB has to stay near 3.2 MB. A detailed drawing
 // can go over, and a model that cannot be stored cannot be published. Only the textures shrink: the
@@ -760,12 +861,7 @@ export function buildGlb({ rgba, w, h, encodePng, name = 'character', backRgba =
   const capTris = earcut(flat, holeIdx.length ? holeIdx : null, 2);
   // vertices: front ring (z=0), back ring (z=-thick), wall rings (own normals)
   const pos = [], nor = [], uv = [], jnt = [], wgt = [];
-  const H = FIG_H, J = 0.012 * H;
-  const weightsFor = (wy) => {
-    const sHip = smoothstep(0.50 * H - 1.6 * J, 0.50 * H + 1.6 * J, wy);
-    const wh = smoothstep(0.55 * H, 0.75 * H, wy);
-    return [1 - sHip, Math.max(0, sHip - wh), wh, 0];
-  };
+  const H = FIG_H, weightsFor = (wy) => rigWeights(wy, H);
   const pushVert = (x, y, z, nx, ny, nz, u, v, wts) => {
     pos.push(x, y, z); nor.push(nx, ny, nz); uv.push(u, v);
     jnt.push(0, 1, 2, 0); wgt.push(wts[0], wts[1], wts[2], wts[3]);
@@ -828,36 +924,10 @@ export function buildGlb({ rgba, w, h, encodePng, name = 'character', backRgba =
   [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].forEach(([sx, sz], i) => {
     bpos.push(sx * blobSize, 0.003, sz * blobSize); bnor.push(0, 1, 0); buv.push(i === 1 || i === 2 ? 1 : 0, i >= 2 ? 1 : 0);
   });
-  const S = 256, blobRgba = new Uint8Array(S * S * 4);
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const dx = (x - S / 2) / (S / 2), dy = (y - S / 2) / (S / 2);
-    const r = Math.sqrt(dx * dx + dy * dy);
-    const a = Math.pow(Math.max(0, 1 - r), 2) * 0.62;
-    const di = (y * S + x) * 4;
-    blobRgba[di + 3] = Math.round(a * 255);
-  }
-  const blobPng = encodePng(S, S, Buffer.from(blobRgba));
+  const blobPng = blobShadowPng(encodePng);
 
   // ---------- binary + JSON ----------
-  const binParts = [];
-  let binLen = 0;
-  const addBuf = (buf, target) => {
-    const pad = (4 - (binLen % 4)) % 4;
-    if (pad) { binParts.push(Buffer.alloc(pad)); binLen += pad; }
-    const off = binLen;
-    binParts.push(buf); binLen += buf.length;
-    return { buffer: 0, byteOffset: off, byteLength: buf.length, ...(target ? { target } : {}) };
-  };
-  const f32 = (arr) => { const b = Buffer.alloc(arr.length * 4); arr.forEach((v, i) => b.writeFloatLE(v, i * 4)); return b; };
-  const u16 = (arr) => { const b = Buffer.alloc(arr.length * 2); arr.forEach((v, i) => b.writeUInt16LE(v, i * 2)); return b; };
-  const u32 = (arr) => { const b = Buffer.alloc(arr.length * 4); arr.forEach((v, i) => b.writeUInt32LE(v >>> 0, i * 4)); return b; };
-  const bufferViews = [], accessors = [];
-  const acc = (buf, type, comp, count, min, max) => {
-    bufferViews.push(addBuf(buf));
-    const a = { bufferView: bufferViews.length - 1, componentType: comp, count, type };
-    if (min) a.min = min; if (max) a.max = max;
-    accessors.push(a); return accessors.length - 1;
-  };
+  const { addBuf, f32, u16, u32, bufferViews, accessors, acc, finish } = glbWriter();
   const minMax3 = (arr) => { const mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9]; for (let i = 0; i < arr.length; i += 3) for (let k = 0; k < 3; k++) { if (arr[i + k] < mn[k]) mn[k] = arr[i + k]; if (arr[i + k] > mx[k]) mx[k] = arr[i + k]; } return [mn, mx]; };
   const [pmn, pmx] = minMax3(pos);
   const aPos = acc(f32(pos), 'VEC3', 5126, pos.length / 3, pmn, pmx);
@@ -873,64 +943,18 @@ export function buildGlb({ rgba, w, h, encodePng, name = 'character', backRgba =
   const aBNor = acc(f32(bnor), 'VEC3', 5126, 4);
   const aBUv = acc(f32(buv), 'VEC2', 5126, 4);
   const aBIdx = acc(u16(bidx), 'SCALAR', 5123, 6);
-  // inverse bind matrices: joints at (0,0,0), (0,0.50H,0), (0,0.64H,0) world
-  const ibm = [];
-  for (const jy of [0, 0.50 * H, 0.64 * H]) {
-    ibm.push(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -jy, 0, 1);
-  }
-  const aIbm = acc(f32(ibm), 'MAT4', 5126, 3);
-  bufferViews[bufferViews.length - 1].byteStride = undefined;
+  const aIbm = rigBinds({ acc, f32 }, H);
   const img0View = bufferViews.length; bufferViews.push(addBuf(texPng));
   const img1View = bufferViews.length; bufferViews.push(addBuf(blobPng));
   const img2View = backPng ? bufferViews.length : -1; if (backPng) bufferViews.push(addBuf(backPng));
 
-  // animations
-  const clips = makeClips();
-  const animations = [];
-  for (const [clipName, clip] of Object.entries(clips)) {
-    const frames = Math.floor(clip.dur * FPS) + 1;
-    const times = [], rigT = [], rigR = [], legsS = [], bellyS = [], headS = [], legsR = [];
-    for (let f = 0; f < frames; f++) {
-      const t = f / FPS, v = sampleKeys(clip.keys, t);
-      times.push(t);
-      rigT.push(v.posX * H, v.posZ * H, 0);
-      const qYaw = quatAxisAngle(0, 1, 0, v.rotZ);
-      const qPitch = quatAxisAngle(1, 0, 0, v.rotX - 90);
-      rigR.push(...quatMul(qYaw, qPitch));
-      for (const [arr, sy] of [[legsS, v.feet], [bellyS, v.belly], [headS, v.head]]) {
-        const sx = 1 / Math.sqrt(sy); arr.push(sx, sy, sx);
-      }
-      legsR.push(...quatAxisAngle(1, 0, 0, v.legSwing));
-    }
-    const samplers = [], channels = [];
-    const samp = (arr, type, target, path) => {
-      const input = acc(f32(times), 'SCALAR', 5126, frames, [0], [clip.dur]);
-      const output = acc(f32(arr), type, 5126, frames);
-      samplers.push({ input, output, interpolation: 'LINEAR' });
-      channels.push({ sampler: samplers.length - 1, target: { node: target, path } });
-    };
-    samp(rigT, 'VEC3', 1, 'translation');
-    samp(rigR, 'VEC4', 1, 'rotation');
-    samp(legsS, 'VEC3', 2, 'scale');
-    samp(legsR, 'VEC4', 2, 'rotation');
-    samp(bellyS, 'VEC3', 3, 'scale');
-    samp(headS, 'VEC3', 4, 'scale');
-    animations.push({ name: clipName, samplers, channels });
-  }
+  const animations = clipAnimations({ acc, f32 }, H);
 
   const gltf = {
     asset: { version: '2.0', generator: 'MOSHI MOSHI glb.mjs' },
     scene: 0,
     scenes: [{ nodes: [0] }],
-    nodes: [
-      { name: name + '_root', children: [1, 5] },
-      { name: name + '_rig', children: [2, 6] },
-      { name: 'legs', translation: [0, 0, 0], children: [3] },
-      { name: 'belly', translation: [0, 0.50 * H, 0], children: [4] },
-      { name: 'head', translation: [0, 0.14 * H, 0] },
-      { name: 'BlobShadow', mesh: 1 },
-      { name, mesh: 0, skin: 0 },
-    ],
+    nodes: rigNodes(name, H),
     meshes: [
       { name: 'plate', primitives: [
         { attributes: { POSITION: aPos, NORMAL: aNor, TEXCOORD_0: aUv, JOINTS_0: aJnt, WEIGHTS_0: aWgt }, indices: aIdxF, material: 0 },
@@ -959,17 +983,8 @@ export function buildGlb({ rgba, w, h, encodePng, name = 'character', backRgba =
       ...(backPng ? [{ bufferView: img2View, mimeType: 'image/png' }] : []),
     ],
     bufferViews, accessors, animations,
-    buffers: [{ byteLength: binLen }],
   };
-  const jsonBuf = Buffer.from(JSON.stringify(gltf), 'utf-8');
-  const jsonPad = (4 - (jsonBuf.length % 4)) % 4;
-  const total = 12 + 8 + jsonBuf.length + jsonPad + 8 + binLen;
-  const head = Buffer.alloc(12 + 8);
-  head.write('glTF', 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(total, 8);
-  head.writeUInt32LE(jsonBuf.length + jsonPad, 12); head.write('JSON', 16);
-  const binHead = Buffer.alloc(8);
-  binHead.writeUInt32LE(binLen, 0); binHead.write('BIN\0', 4);
   _lap('geometry+animations');
-  const glb = Buffer.concat([head, jsonBuf, Buffer.alloc(jsonPad, 0x20), binHead, ...binParts]);
+  const glb = finish(gltf);
   return { glb, aspect: bw / bh, edgeColor: edgeSrgb };
 }

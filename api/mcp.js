@@ -5,10 +5,11 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import VFX_SOURCES from './vfx-sources.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { createHmac, createHash, randomBytes } from 'node:crypto';
+import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { inflateSync, deflateSync } from 'node:zlib';
 import { z } from 'zod';
 import { buildFittingGlb } from './glb.mjs';
+import { startSolid, waitSolid, takeTicket, dressSolid } from './solid.mjs';
 import { findViews, ownArt } from './sheet.mjs';
 import { normAns, answerForms } from './answers.mjs';
 import { parseSamText, decodeOneBitMask } from './sam.mjs';
@@ -20,6 +21,12 @@ const SECRET = process.env.CARD_SECRET || '';
 if (!SECRET) throw new Error('CARD_SECRET is not set: refusing to start.');
 const MODEL_API_KEY = process.env.MODEL_API_KEY || '';
 const HACKARS_API_KEY = process.env['HACKARS_API_KEY'] || '';
+// A solid 3D model instead of the semi-3D one (solid.mjs). The service's terms do not let a product
+// offer its generation to other people without its written permission, so this is for HACK IT's own
+// people: the tool does not exist until both a key and a passphrase (8 characters or more) are set.
+const SOLID_KEY = process.env.TRIPO_API_KEY || '', SOLID_CODE = (process.env.SOLID_CODE || '').trim();
+const SOLID_DAILY = Number(process.env.SOLID_DAILY || 10);   // models a day, everyone together
+const SOLID_ON = !!(SOLID_KEY && SOLID_CODE.length >= 8 && SOLID_DAILY > 0);
 const HACKARS_API_URL = process.env.HACKARS_API_URL || 'https://hackar-s.com/api/project-create';
 const ASSET_STORE_URL = process.env.ASSET_STORE_URL || 'https://hackar-s.com/api/asset-store';
 const API_BASE = 'https://api.meta.ai/v1';
@@ -43,6 +50,7 @@ const spellOf = (id) => ULTRA_SPELLS.find((s) => s.id === id) || ULTRA_SPELLS[0]
 // カード：会話の状態（同意・テーマ・AR・証明）を指す短い札。Muse が持ち回る。
 // AR／証明トークン：表示に必要な最小データを署名付きで URL 自体に埋め込む（ページは再起動後も開ける）。
 const sign = (s) => createHmac('sha256', SECRET).update(s).digest('base64url').slice(0, 10);
+const sameText = (a, b) => timingSafeEqual(...[a, b].map((x) => createHash('sha256').update(String(x || '').trim()).digest()));
 const packTok = (obj) => { const b = Buffer.from(JSON.stringify(obj)).toString('base64url'); return `${b}.${sign(b)}`; };
 const readTok = (tok) => {
   const m = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{10})$/.exec((tok || '').trim());
@@ -75,9 +83,11 @@ const applyState = (u, c) => {
   Object.assign(u, { agreed: !!c.a, theme: c.t, arTok: c.ar, arId: readTok(c.ar)?.i || null, certTok: c.c, hackarsUrl: c.hu, hackarsProjectId: c.hp || null, composedAt: c.ct || 0, composedSeq: c.cq || 0, working: c.w || 0, held: c.h || null, seq: c.q });
   u.savedJson = JSON.stringify(stateOf(u));
 };
-async function saveVersion(o, q, json) {
+const saveVersion = (o, q, json) => saveName(stateName(o, q), json);
+// Saves a name once: 'saved', 'taken' (somebody has it) or 'failed'.
+async function saveName(name, json) {
   try {
-    const r = await fetch(ASSET_STORE_URL, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': HACKARS_API_KEY }, body: JSON.stringify({ kind: 'json', base64: Buffer.from(json).toString('base64'), name: stateName(o, q) }), signal: AbortSignal.timeout(15_000) });
+    const r = await fetch(ASSET_STORE_URL, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': HACKARS_API_KEY }, body: JSON.stringify({ kind: 'json', base64: Buffer.from(json).toString('base64'), name }), signal: AbortSignal.timeout(15_000) });
     if (r.ok) return 'saved';
     return r.status === 409 ? 'taken' : 'failed';
   } catch { return 'failed'; }
@@ -1835,7 +1845,7 @@ function buildServer() {
     try {
       const th = u.theme;
       let comp = null, imgId = null, sparkUsage = null, imageUsage = null, usedModel = false, notes = [], transparentApplied = false;
-      let glbUrl = null, glbAspect = null, faces = {}, rawPngBuf = null, keyedBuf = null, keyCh = 1, samUsage = null, own = null;
+      let glbUrl = null, glbAspect = null, cutUrl = null, faces = {}, rawPngBuf = null, keyedBuf = null, keyCh = 1, samUsage = null, own = null;
       if (MODEL_API_KEY) {
         // The drawing only needs the theme, so it starts alongside the design.
         if (ownPicture) {
@@ -1930,6 +1940,7 @@ function buildServer() {
       // ここで保存しておくことで、別インスタンスの publish でも公開できる。
       if (keyedBuf) {
         if (!backJob) startArtJobs();
+        const cutJob = SOLID_ON ? storeAsset('png', keyedBuf) : null;   // the faces are kept small; a solid model is made from the full cut-out
         try {
           const { w, h, rgba } = decodePng(keyedBuf);
           const back = await backJob;
@@ -1940,13 +1951,14 @@ function buildServer() {
           console.log('[AR] glb-built', JSON.stringify({ theme: th, bytes: built.glb.length, texScale: Number(built.texScale.toFixed(2)), aspect: glbAspect, stored: !!glbUrl, back: !!back }));
         } catch (e) { console.log('[AR] glb-failed', JSON.stringify({ theme: th, error: String(e?.message || e) })); notes.push('3Dモデルの生成に失敗しました'); }
         faces = await facesJob;
+        cutUrl = await cutJob;
       }
 
       const usage = (sparkUsage || imageUsage || samUsage) ? { s: normUsage(sparkUsage), i: normUsage(imageUsage), ...(samUsage ? { a: samUsage } : {}), ...(checkUsage ? { k: normUsage(checkUsage) } : {}) } : null;
       const ck = proofJob ? await proofJob : null;
       const arId = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0');
       const ownArtNote = ownPicture ? (own ? { exact: true, sheet: own.sheet, read: own.read, ownBack: !!own.back } : { exact: false }) : undefined;
-      const arTok = packTok({ rq: [effect || 'auto', talkLang || '', pictureId(ownPicture)], oa: ownArtNote, ck: ck || undefined, sc: check ? { ok: check.ok, score: check.score, issues: (check.issues || []).slice(0, 3), redrawn, before: check.before ? { score: check.before.score } : null } : undefined, i: arId, ti: comp.title, tx: comp.text, c: comp.color, e: comp.effect, th, im: imgId, um: usedModel ? 1 : undefined, bg: 'transparent', mo: 'bounce', ac: action || undefined, g: glbUrl || undefined, asp: glbAspect || undefined, f: Object.keys(faces).length ? faces : undefined, nm: comp.name, ps: comp.persona, lg: talkLang || langOf(th) });
+      const arTok = packTok({ rq: [effect || 'auto', talkLang || '', pictureId(ownPicture)], oa: ownArtNote, ck: ck || undefined, sc: check ? { ok: check.ok, score: check.score, issues: (check.issues || []).slice(0, 3), redrawn, before: check.before ? { score: check.before.score } : null } : undefined, i: arId, ti: comp.title, tx: comp.text, c: comp.color, e: comp.effect, th, im: imgId, um: usedModel ? 1 : undefined, bg: 'transparent', mo: 'bounce', ac: action || undefined, g: glbUrl || undefined, asp: glbAspect || undefined, f: Object.keys(faces).length ? faces : undefined, cu: cutUrl || undefined, nm: comp.name, ps: comp.persona, lg: talkLang || langOf(th) });
       u.arTok = arTok; u.arId = arId; u.certTok = null; u.composedAt = Date.now(); u.composedSeq = (u.seq || 0) + 1; u.held = (check && !check.ok) || comp.ip || ownPicture ? { s: check && !check.ok ? check.score : null, i: check && !check.ok ? (check.issues || []).slice(0, 3) : [], r: comp.ip || (ownPicture ? ((talkLang || langOf(th)) === 'en' ? 'the picture you uploaded' : 'アップロードした絵') : null) } : null; releaseWork(u);
       u.hackarsUrl = null; u.hackarsProjectId = null; u.playUrl = null; // a new character needs its own project, not the last one's link
       const spell = spellOf(comp.effect);
@@ -2009,7 +2021,7 @@ function buildServer() {
           handPlay: { talkName: p.nm || '', talkPersona: p.ps || '', talkLang: p.lg || langOf(p.th || '') },
         };
         if (aspect) body.modelAspect = aspect;
-        if (p.f && Object.keys(p.f).length) body.expressions = p.f;
+        if (!p.sg && p.f && Object.keys(p.f).length) body.expressions = p.f;   // the faces fit the drawing, not a solid model's texture
         const r = await fetch(HACKARS_API_URL, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-api-key': HACKARS_API_KEY },
@@ -2046,6 +2058,73 @@ function buildServer() {
     };
   });
 
+  // ---- 立体にする（社内用）：compose の絵から本物の3Dを作り、半立体と入れ替える ----
+  if (SOLID_ON) server.registerTool('make_solid', {
+    title: '立体にする（社内用）',
+    description: 'compose_ar で作ったキャラを、半立体から、後ろや横まで形のある立体の3Dモデルに作り直す。HACK IT の社内用で、合言葉が要る。ユーザーが自分から「立体で」「Tripoで」「本物の3Dで」と言ったときだけ、compose_ar のあと・publish_ar の前に呼ぶ（こちらから勧めない）。絵は外部の3D生成サービスに送られるので、呼ぶ前に一言伝える。1〜3分かかる。stillMaking が返ったら、同じ card でもう一度呼ぶ（続きから待つだけで、作り直しにはならない）。できたら publish_ar で公開する。公開済みのキャラを立体にしたときは、新しいリンクになる。',
+    inputSchema: {
+      nickname: nickArg,
+      passphrase: z.string().max(100).optional().describe('ユーザーが言った社内の合言葉。分からなければユーザーに聞く。あなたが推測して入れない'),
+      undo: z.boolean().optional().describe('ユーザーが「半立体に戻して」と言ったときだけ true'),
+      card: cardArg,
+    },
+    annotations: { title: '立体にする（社内用）', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, async ({ nickname, passphrase, undo, card }) => {
+    const t0 = Date.now();
+    const u = await getU(nickname, card);
+    if (u.badCard) return badCardReply(u);
+    if (stillWorking(u)) return busyReply(u, 'make_solid');
+    if (!u.arTok) return { content: [{ type: 'text', text: 'まだARができてないみたい。先に compose_ar で組み立ててね。' }], structuredContent: { needsCompose: true, card: await packCard(u) } };
+    const say = async (ja, en, more) => ({ content: [{ type: 'text', text: readTok(u.arTok)?.lg === 'en' ? en : ja }], structuredContent: { ...more, card: await packCard(u) } });
+    // a different model is a different project, so the old link and certificate do not carry over
+    const swap = (p) => { const i = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0'); Object.assign(u, { arTok: packTok({ ...p, i }), arId: i, hackarsUrl: null, hackarsProjectId: null, playUrl: null, certTok: null, composedAt: Date.now() }); };
+    const first = readTok(u.arTok) || {};
+    if (undo) {
+      if (first.sg) swap({ ...first, g: first.sg[0], asp: first.sg[1], sg: undefined, sd: [first.g, first.asp] });
+      return say('半立体に戻したよ。このまま publish_ar で公開できるよ。', 'Back to the semi-3D model. It is ready for publish_ar.', { solid: false });
+    }
+    const done = () => say('立体にできたよ！後ろや横からも見られる3Dモデルになったよ。このまま publish_ar で公開してね。「半立体に戻して」と言えば戻せるよ。', 'It is solid now: a 3D model with a real back and sides. Publish it with publish_ar. Say "back to semi-3D" to undo.', { solid: true, glb: readTok(u.arTok)?.g || null });
+    if (first.sd) swap({ ...first, g: first.sd[0], asp: first.sd[1], sg: [first.g, first.asp], sd: undefined });   // it was made before: no need to make it again
+    if (first.sg || first.sd) return done();
+    if (!first.so && !sameText(passphrase, SOLID_CODE)) return say('立体にするのは社内用だよ。合言葉が合わなかったので、何も変えていないよ。半立体のままなら、そのまま publish_ar で公開できるよ。', 'Solid models are for HACK IT staff only. The passphrase did not match, so nothing changed. The semi-3D character can still be published with publish_ar.', { needsPassphrase: true });
+    const claim = await claimWork(u);
+    if (claim !== 'claimed') return claim === 'busy' ? busyReply(u, 'make_solid') : retryReply();
+    let p = readTok(u.arTok) || {};   // the claim may have brought in a call that finished meanwhile
+    const keep = (more) => { p = { ...p, ...more }; u.arTok = packTok(p); };
+    try {
+      if (p.sg) { releaseWork(u); return done(); }
+      if (!p.so) {
+        const art = p.cu || p.f?.neutral;
+        if (!art || !p.g) { releaseWork(u); return say('このキャラは元の絵が残っていないので、立体にできなかったよ。半立体のまま公開できるよ。', 'The picture of this character is not stored, so it cannot be made solid. The semi-3D one can be published.', { solid: false }); }
+        const ticket = await takeTicket((name) => saveName(name, '{"solid model":"one"}'), SECRET, SOLID_DAILY);
+        console.log('[AR] solid-ticket', JSON.stringify({ ticket }));
+        if (ticket !== 'saved') { releaseWork(u); return ticket === 'full' ? say('今日の分の立体は、もう作り終わったよ。明日また作れるよ。半立体のままなら、いま公開できるよ。', 'Today\'s solid models are all used up. Try again tomorrow, or publish the semi-3D one now.', { solid: false, dayIsFull: true }) : retryReply(); }
+        keep({ so: await startSolid(art, SOLID_KEY) });
+        await packCard(u);   // saved at once: a reply lost from here on goes back to this model instead of paying for another
+      }
+      const modelUrl = await waitSolid(p.so, SOLID_KEY, t0 + 120_000);
+      if (!modelUrl) { releaseWork(u); return say('立体はまだ作っている途中だよ。30秒ほど待って、同じ card でもう一度 make_solid を呼んでね。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card. It goes on from here.', { stillMaking: true }); }
+      const r = await fetch(modelUrl, { signal: AbortSignal.timeout(20_000) });
+      if (!r.ok) throw new Error('model download ' + r.status);
+      const raw = Buffer.from(await r.arrayBuffer());
+      let built;
+      try { built = dressSolid(raw, { encodePng }); } catch (e) { throw Object.assign(e, { over: true }); }   // it would fail the same way again
+      const { glb, aspect } = built;
+      const url = await storeAsset('glb', glb) || await storeAsset('glb', glb);
+      if (!url) throw new Error('the model could not be stored');
+      const { so, ...rest } = p;
+      swap({ ...rest, g: url, asp: aspect, sg: [p.g, p.asp] });
+      releaseWork(u);
+      console.log('[AR] solid-done', JSON.stringify({ nickname: u.nickname, bytes: glb.length, ms: Date.now() - t0 }));
+      return done();
+    } catch (e) {
+      console.log('[AR] solid-failed', JSON.stringify({ error: String(e?.message || e), started: !!p.so, ms: Date.now() - t0 }));
+      if (e?.over) keep({ so: undefined });   // there will be no model. Anything else can go on from the same one
+      releaseWork(u);
+      return say(`立体がうまくできなかったよ。${e?.code === 2010 ? '（3D生成サービスの残高が足りないみたい。管理している人に伝えてね）' : ''}${p.so ? '少し待って、同じ card でもう一度 make_solid を呼ぶと、続きから進めるよ。' : 'もう一度頼むか、'}半立体のままなら、そのまま publish_ar で公開できるよ。`, `The solid model did not work out. ${p.so ? 'Call make_solid again with the same card in a moment to go on from here, or publish' : 'Ask again, or publish'} the semi-3D one with publish_ar.`, { solid: false, solidFailed: true });
+    }
+  });
+
   server.registerTool('remix_ar', {
     title: '魔法を変える',
     description: '作ったARキャラはそのままに、魔法だけを変えた別バージョンを作る（画像の再生成はしないので速い）。ユーザーが「魔法を変えて」「エフェクトを変えて」と言ったら呼ぶ。呼んだら、続けて publish_ar を呼んで新しい公開リンクを出すこと。',
@@ -2062,7 +2141,7 @@ function buildServer() {
     const p = readTok(u.arTok) || {};
     const ef = effect || p.e || 'lightning';
     const arId = Date.now().toString(36).toUpperCase().slice(-6) + Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0');
-    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, um: p.um, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, nm: p.nm, ps: p.ps, lg: p.lg });
+    const arTok = packTok({ ck: p.ck, i: arId, ti: p.ti, tx: p.tx, c: p.c, e: ef, th: p.th, im: p.im, um: p.um, bg: p.bg, mo: p.mo, ac: p.ac, g: p.g, asp: p.asp, f: p.f, cu: p.cu, so: p.so, sg: p.sg, sd: p.sd, nm: p.nm, ps: p.ps, lg: p.lg });
     u.arTok = arTok; u.arId = arId; u.hackarsUrl = null; u.hackarsProjectId = null; u.certTok = null; u.composedAt = Date.now();
     const text = `変えたよ！魔法：${spellOf(ef).label}\nこのまま publish_ar で新しい公開リンクを出すね。`;
     return { content: [{ type: 'text', text }], structuredContent: { title: p.ti, effect: ef, card: await packCard(u) } };
@@ -2209,7 +2288,7 @@ const isBrowser = (request) => request.method === 'GET' && !(request.headers.get
 // ---- 使いすぎ防止：お金のかかる道具（モデル呼び出し・本番への公開）に回数の上限をかける ----
 // Muse 経由の呼び出しは同じ IP から来ることが多いので、IP ごとは緩め、全体（このインスタンス）で締める。
 // AR_PAUSED=1 にすると、お金のかかる道具だけ止まる（ページ表示などはそのまま）。
-const COSTLY = { compose_ar: [20, 60], publish_ar: [30, 90], remix_ar: [30, 90], make_play: [20, 60] };   // [IP ごと, 全体] / 1時間
+const COSTLY = { compose_ar: [20, 60], publish_ar: [30, 90], remix_ar: [30, 90], make_play: [20, 60], make_solid: [20, 40] };   // [IP ごと, 全体] / 1時間
 const hits = new Map();
 function allow(key, max, windowMs = 3600_000) {
   const now = Date.now(), a = (hits.get(key) || []).filter((t) => now - t < windowMs);
