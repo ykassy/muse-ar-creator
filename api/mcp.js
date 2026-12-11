@@ -125,13 +125,19 @@ async function writeState(u) {
 // version that got in first, with what only that version knows.
 function onTop(u, c) {
   u.working = workNow(u, c);
-  const a = readTok(u.arTok), b = readTok(c.ar);
+  const a = readTok(u.arTok), b = readTok(c.ar), known = u.savedJson ? readTok(JSON.parse(u.savedJson).ar) : null;
   if (a && b && a.i === b.i && c.hu && !u.hackarsUrl) { u.hackarsUrl = c.hu; u.hackarsProjectId = c.hp || null; }   // published meanwhile
   // A solid model ordered, finished or put away meanwhile belongs to the same character.
+  const order = (t) => JSON.stringify([t?.so, t?.sq, t?.tk]), was = order(known?.g === a?.g ? known : null);
   if (a?.g && a.g === b?.g && b.sd && !a.sd) u.arTok = packTok({ ...a, sd: b.sd, so: undefined, sq: undefined, tk: b.tk });
-  else if (a && b && a.g === b.g && !a.so && (b.so || b.sq || b.tk)) u.arTok = packTok({ ...a, so: b.so, sq: b.sq, tk: b.tk });
+  else if (a && b && a.g === b.g && order(a) !== order(b)) {
+    if (order(a) === was) u.arTok = packTok({ ...a, so: b.so, sq: b.sq, tk: b.tk });   // the order moved on over there, not here
+    else if (order(b) !== was) u.arTok = packTok({ ...a, so: a.so || b.so, sq: a.sq || b.sq || (a.so && b.so && a.so !== b.so ? 1 : undefined), tk: a.tk && b.tk });   // on both sides: one may be paid for that no number is left of, so ask first
+  }
   else if (a?.g && b?.sg && b.sg[0] === a.g && !a.sd) u.arTok = packTok({ ...a, g: b.g, asp: b.asp, sg: b.sg, so: undefined, sq: undefined, tk: b.tk });
-  u.seq = c.q;
+  const there = { nickname: u.nickname, ownerId: u.ownerId };   // from here on, that version is the one last seen
+  applyState(there, c);
+  u.savedJson = there.savedJson; u.seq = c.q;
 }
 // The note to keep when another version got in first: our own job while it runs, nothing once it is
 // done (the other version may have copied our note), or else the job somebody else has.
@@ -2142,8 +2148,8 @@ function buildServer() {
       for (let k = 0; k < 3; k++) {
         keep(more);
         const saved = (await packCard(u)).startsWith('HC3.'), now = readTok(u.arTok) || {};
-        if (Object.keys(more).every((x) => now[x] === more[x])) return saved;
-        p = now;
+        p = now;   // also when it went well: a change of spell may have come in with it
+        if (Object.keys(more).every((x) => now[x] === more[x] || (x === 'sq' && now.sq))) return saved;   // "ask first" may have been added
       }
       return false;
     };

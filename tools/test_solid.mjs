@@ -578,6 +578,72 @@ atSave = null;
 assert.equal((await fresh16.call('make_solid', { card: remix16.card, passphrase })).glb, in16.glb);
 assert.equal(made.length, count + 1);
 
+// The first model failed and the second order was never answered, or its server stopped. A certificate
+// from before that, saved late by another server, does not take away the note that one may be paid for.
+for (const how of ['lost', 'stopped']) {
+  ahead += 86_400_000;
+  const it = await compose(`late-${how}`), mine = await client(`../api/mcp.js?mine-${how}`), late17 = await client(`../api/mcp.js?late-${how}`);
+  count = made.length;
+  task = { status: 'running' };
+  const open17 = await mine.call('make_solid', { card: it.card, passphrase });
+  assert.equal(open17.stillMaking, true);
+  g = gate(); reached = gate();
+  atSave = firstSave(async () => { reached.open(); await g.wait; });
+  const cert17 = late17.call('issue_certificate', { card: open17.card });
+  await reached.wait;
+  task = { status: 'failed' };
+  const gone = await mine.call('make_solid', { card: open17.card });
+  assert.deepEqual([gone.solidFailed, gone.askBeforeAgain], [true, undefined]);
+  if (how === 'lost') lost = true; else atStart = () => new Promise(() => {});
+  const unheard = mine.call('make_solid', { card: gone.card, passphrase });
+  if (how === 'lost') assert.equal((await unheard).askBeforeAgain, true);
+  else while (made.length < count + 2) await nap(5);
+  lost = false; atStart = null;
+  g.open();
+  let from17 = (await cert17).card;
+  atSave = null;
+  ahead += 180_000;
+  for (let k = 0; k < 3; k++) { const r = await late17.call('make_solid', { card: from17, passphrase }); assert.equal(r.askBeforeAgain, true, how); from17 = r.card; }
+  assert.equal(made.length, count + 2, how);
+}
+
+// Two orders, because the first server took longer than anybody waits for it. One number is kept, and
+// when that model fails the other may still be there, so nobody orders a third without asking.
+ahead += 86_400_000;
+const eighteen = await compose('eighteen'), late18 = await client('../api/mcp.js?late18');
+g = gate(); count = made.length;
+task = { status: 'running' };
+atStart = async () => { if (made.length === count + 1) await g.wait; };
+const long18 = late18.call('make_solid', { card: eighteen.card, passphrase });
+while (made.length < count + 1) await nap(5);
+ahead += 180_000;
+assert.equal((await call('make_solid', { card: eighteen.card, passphrase, again: true })).stillMaking, true);
+g.open();
+let from18 = (await long18).card;
+atStart = null;
+task = { status: 'failed' };
+for (let k = 0; k < 3; k++) { const r = await late18.call('make_solid', { card: from18, passphrase }); assert.equal(r.askBeforeAgain, true); from18 = r.card; }
+assert.equal(made.length, count + 2);
+
+// "Being ordered" is saved but the answer is lost, and a change of spell gets in before the next try.
+ahead += 86_400_000;
+const nineteen = await compose('nineteen');
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+g = gate(); reached = gate(); count = made.length;
+atSave = firstSave(async () => { reached.open(); await g.wait; });
+const remix19 = other.call('remix_ar', { card: nineteen.card, effect: 'light' });
+await reached.wait;
+const ordering = (json) => (json.match(/eyJ[\w-]+/g) || []).some((b) => Buffer.from(b, 'base64url').toString().includes('"sq":1'));
+let cut = false;
+atSaved = async (name) => { if (cut || !name || !ordering(store.get(name))) return null; cut = true; g.open(); await remix19; return turnedAway(); };
+const in19 = await call('make_solid', { card: nineteen.card, passphrase });
+atSave = atSaved = null;
+assert.ok(cut);
+assert.equal(in19.solid, true);
+assert.equal(made.length, count + 1);
+await call('publish_ar', { card: in19.card });
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'), 'the new spell was lost');
+
 // An order the service gave up on, asked about by two calls without the passphrase: no new order.
 const nine = await compose('nine');
 task = { status: 'running' };
