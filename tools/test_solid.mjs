@@ -85,7 +85,7 @@ const encodePng = (w, h, px) => png(w, h, (x, y) => px.subarray((y * w + x) * 4,
 
 // ---- the tool ----
 const store = new Map(), made = [], pages = { art: [], publish: [] };
-let task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' }, credits_consumed: 7310001 }, refuse = null, storeDown = false, glbs = 0, model = () => new Response(serviceModel()), lost = false, atStart = null, atSave = null, atRead = null, atWait = null;
+let task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' }, credits_consumed: 7310001 }, refuse = null, storeDown = false, glbs = 0, model = () => new Response(serviceModel()), lost = false, atStart = null, atSave = null, atRead = null, atWait = null, atSaved = null, atPublish = null;
 const chat = (o) => Response.json({ choices: [{ message: { content: JSON.stringify(o) } }], usage: {} });
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
@@ -108,9 +108,11 @@ globalThis.fetch = async (url, init = {}) => {
     if (store.has(key)) { if (atSave) await nap(60); return new Response('{}', { status: 409 }); }
     store.set(key, Buffer.from(base64, 'base64').toString(kind === 'json' ? 'utf8' : 'latin1'));
     if (kind === 'glb') glbs++;
+    const unheard = await atSaved?.(name);
+    if (unheard) return unheard;
     return Response.json({ url: `http://store/ar-creator/${key}.${kind}` });
   }
-  if (u.includes('/api/project-create')) { pages.publish.push(JSON.parse(init.body)); return Response.json({ url: `http://hackars/${pages.publish.length}`, projectId: `p${pages.publish.length}` }); }
+  if (u.includes('/api/project-create')) { pages.publish.push(JSON.parse(init.body)); const at = pages.publish.length; await atPublish?.(); return Response.json({ url: `http://hackars/${at}`, projectId: `p${at}` }); }
   if (u.endsWith('/images/generations') || u.endsWith('/images/edits')) return Response.json({ data: [{ b64_json: drawing }], usage: {} });
   if (u.endsWith('/chat/completions')) return init.body.includes('image_url') ? chat({ ok: true, score: 9, issues: [], fix: '' }) : chat({ title: 'Lantern', text: 'A light', color: '#ffaa00', effect: 'fire', name: 'Lumi', persona: 'Warm.', ip: '', action: 'hops' });
   const m = /(?:code\/|ar-creator\/)([A-Z0-9]+-\d{4}|[0-9a-f-]{36})\.json/.exec(u);
@@ -344,6 +346,133 @@ assert.equal(early.composing, true, 'published while it was being made');
 assert.equal(stood.solid, true);
 assert.ok((await other.call('publish_ar', { card: stood.card })).url);
 
+// An order that was never answered stays noted: a second one that is turned away, or that the service
+// gives up on, does not open the way for a third without asking.
+ahead += 86_400_000;
+const eleven = await compose('eleven');
+lost = true;
+assert.equal((await call('make_solid', { card: eleven.card, passphrase })).askBeforeAgain, true);
+lost = false;
+refuse = { status: 403, body: { code: 2010, message: 'not enough credit' } };
+assert.equal((await call('make_solid', { card: eleven.card, passphrase, again: true })).solidFailed, true);
+refuse = null;
+let count = made.length;
+assert.equal((await call('make_solid', { card: eleven.card, passphrase })).askBeforeAgain, true);
+task = { status: 'failed' };
+assert.equal((await call('make_solid', { card: eleven.card, passphrase, again: true })).solidFailed, true);
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+assert.equal((await call('make_solid', { card: eleven.card, passphrase })).askBeforeAgain, true);
+assert.equal(made.length, count + 1);
+
+// A claim that has to be written again looks first at who got in meanwhile.
+const gate = () => { let open; const wait = new Promise((r) => { open = r; }); return { wait, open }; };
+const turnedAway = () => new Response('{}', { status: 503 });
+const firstSave = (f) => { let first = true; return async (name) => { if (!name || !first) return null; first = false; return f(); }; };
+ahead += 86_400_000;
+const twelve = await compose('twelve'), fresh3 = await client('../api/mcp.js?fresh3');
+count = made.length;
+let g = gate();
+atSave = firstSave(() => { g.open(); return turnedAway(); });
+atStart = async () => nap(900);
+const again12 = fresh3.call('make_solid', { card: twelve.card, passphrase });
+await g.wait;
+const holder = other.call('make_solid', { card: twelve.card, passphrase });
+await nap(60);
+assert.equal((await fresh3.call('publish_ar', { card: twelve.card })).composing, true);
+assert.equal((await again12).composing, true);
+assert.equal((await holder).solid, true);
+atSave = atStart = null;
+assert.equal(made.length, count + 1);
+
+// The model came in and was put away again while this call waited for its turn: it is taken out, not paid for.
+const thirteen = await compose('thirteen');
+task = { status: 'running' };
+const open13 = await call('make_solid', { card: thirteen.card, passphrase });
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+count = made.length;
+g = gate(); let reached = gate();
+atSave = firstSave(async () => { reached.open(); await g.wait; return turnedAway(); });
+const behind13 = other.call('make_solid', { card: open13.card, passphrase });
+await reached.wait;
+const in13 = await call('make_solid', { card: open13.card });
+assert.equal((await call('make_solid', { card: in13.card, undo: true })).solid, false);
+g.open();
+assert.equal((await behind13).glb, in13.glb);
+atSave = null;
+assert.equal(made.length, count);
+
+// A change of spell that started before the model was finished keeps the finished model.
+const fourteen = await compose('fourteen');
+task = { status: 'running' };
+const open14 = await call('make_solid', { card: fourteen.card, passphrase });
+task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
+g = gate(); reached = gate();
+const real14 = Date.now;
+atSave = firstSave(async () => { reached.open(); await g.wait; });
+Date.now = () => real14() + 5000;   // its clock is ahead, so it counts as the newer one
+const remix14 = other.call('remix_ar', { card: open14.card, effect: 'light' });
+await reached.wait;
+Date.now = real14;
+const in14 = await call('make_solid', { card: open14.card });
+g.open();
+await call('publish_ar', { card: (await remix14).card });
+atSave = null;
+assert.equal(pages.publish.at(-1).modelGlbUrl, in14.glb);
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'));
+
+// ---- the same care for the tools everybody uses ----
+// The claim was saved and only the answer was lost: the job is ours, so it goes on.
+const p1 = await compose('p1');
+atSaved = firstSave(turnedAway);
+assert.ok((await call('publish_ar', { card: p1.card })).url);
+atSaved = null;
+
+// A certificate that started before the publish was finished keeps its link: no second project.
+const p2 = await compose('p2');
+g = gate(); reached = gate();
+atSave = firstSave(async () => { reached.open(); await g.wait; });
+const cert2 = other.call('issue_certificate', { card: p2.card });
+await reached.wait;
+const pub2 = await call('publish_ar', { card: p2.card });
+g.open();
+count = pages.publish.length;
+assert.equal((await other.call('publish_ar', { card: (await cert2).card })).url, pub2.url);
+atSave = null;
+assert.equal(pages.publish.length, count);
+
+// A change of spell during a publish copies the mark of that job. It can be published right after.
+const p3 = await compose('p3');
+g = gate(); reached = gate();
+atSave = firstSave(async () => { reached.open(); await g.wait; });
+const remix3 = other.call('remix_ar', { card: p3.card, effect: 'light' });
+await reached.wait;
+atPublish = async () => { atPublish = null; g.open(); await remix3; };
+await call('publish_ar', { card: p3.card });
+atSave = null;
+assert.ok((await other.call('publish_ar', { card: (await remix3).card })).url);
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'));
+
+// A slow read that ends after the change of spell does not bring the old one back.
+const p4 = await compose('p4'), fresh4 = await client('../api/mcp.js?fresh4');
+g = gate(); let reads = 0, holding = true;
+atRead = async () => { if (holding && ++reads > 1) await g.wait; };
+const cert4 = fresh4.call('issue_certificate', { card: p4.card });
+while (reads < 2) await nap(2);
+holding = false;
+const remix4 = await fresh4.call('remix_ar', { card: p4.card, effect: 'light' });
+g.open();
+await cert4;
+atRead = null;
+await call('publish_ar', { card: remix4.card });
+assert.ok(JSON.stringify(pages.publish.at(-1)).includes('light'));
+
+// Two things asked for at once on one server: the publish waits for the other save, and goes on.
+const p5 = await compose('p5');
+atSave = async () => nap(60);
+const [, pub5] = await Promise.all([call('issue_certificate', { card: p5.card }), nap(20).then(() => call('publish_ar', { card: p5.card }))]);
+atSave = null;
+assert.ok(pub5.url);
+
 // An order the service gave up on, asked about by two calls without the passphrase: no new order.
 const nine = await compose('nine');
 task = { status: 'running' };
@@ -364,6 +493,7 @@ assert.equal(made.length, before);
 // Strangers without the passphrase cannot use up the turns of those who have it.
 task = { status: 'success', output: { model_url: 'https://cdn.service/model.glb' } };
 const stranger = await client('../api/mcp.js?on', '203.0.113.9');
+ahead += 86_400_000;
 const ten = await compose('ten');
 let stopped = 0;
 for (let k = 0; k < 60; k++) await stranger.call('make_solid', { passphrase: `guess ${k}` }).catch(() => { stopped++; });

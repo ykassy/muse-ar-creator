@@ -96,6 +96,12 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // Versions are write-once, so writing the next one is atomic. "taken" means another instance got
 // there first; a failed write tries the same version again, because a gap would hide what follows.
 async function saveState(u) {
+  u.saves = (u.saves || 0) + 1; u.savingSince = Date.now();
+  try { return await writeState(u); } finally { u.saves--; }
+}
+// While a save is on its way, what this instance holds is newer than anything it can read.
+const saving = (u) => u.saves > 0 && Date.now() - u.savingSince < 170_000;
+async function writeState(u) {
   for (let k = 0; k < 6; k++) {
     const next = (u.seq || 0) + 1, json = JSON.stringify(stateOf(u));
     const r = await saveVersion(u.ownerId, next, json);
@@ -104,14 +110,25 @@ async function saveState(u) {
     let c;
     try { c = await newestState(u.ownerId, next); } catch { await pause(250 * (k + 1)); continue; }
     if (!c || c.keep) { u.seq = next; continue; }
-    if ((c.ct || 0) > (u.composedAt || 0)) { applyState(u, c); if (inHand(u)) u.working = u.mine; return true; }   // it holds a newer character: ours is out of date
-    if (!u.holding) u.working = c.w === u.mine ? 0 : c.w || 0;   // our own finished job may still be noted there
-    const a = readTok(u.arTok), b = readTok(c.ar);   // a solid model ordered meanwhile belongs to the same character
+    if ((c.ct || 0) > (u.composedAt || 0)) {   // it holds a newer character: ours is out of date
+      applyState(u, c);
+      u.working = workNow(u, c);
+      if (JSON.stringify(stateOf(u)) === u.savedJson) return true;
+      continue;
+    }
+    u.working = workNow(u, c);
+    const a = readTok(u.arTok), b = readTok(c.ar);
+    if (a && b && a.i === b.i && c.hu && !u.hackarsUrl) { u.hackarsUrl = c.hu; u.hackarsProjectId = c.hp || null; }   // published meanwhile
+    // A solid model ordered or finished meanwhile belongs to the same character.
     if (a && b && a.g === b.g && !a.so && (b.so || b.sq || b.tk)) u.arTok = packTok({ ...a, so: b.so, sq: b.sq, tk: b.tk });
+    else if (a?.g && b?.sg && b.sg[0] === a.g && !a.sd) u.arTok = packTok({ ...a, g: b.g, asp: b.asp, sg: b.sg, so: undefined, sq: undefined, tk: b.tk });
     u.seq = c.q;
   }
   return false;
 }
+// The note to keep when another version got in first: our own job while it runs, nothing once it is
+// done (the other version may have copied our note), or else the job somebody else has.
+const workNow = (u, c) => (inHand(u) ? u.mine : c.w && c.w === u.mine ? 0 : c.w || 0);
 async function packCard(u) {
   if (!u.ownerId) return longCard(u);
   if (JSON.stringify(stateOf(u)) !== u.savedJson && !(await saveState(u))) return longCard(u);   // storage is down: the long card still carries everything
@@ -122,16 +139,21 @@ async function packCard(u) {
 // race can bring in a newer state, so the caller checks again after a claim. With storage down
 // nobody can hold the job, so it does not start.
 async function claimWork(u) {
+  const tried = [];
+  const hold = (t) => { u.working = u.mine = t; u.holding = true; return 'claimed'; };
   for (let k = 0; k < 6; k++) {
-    if (inHand(u)) return 'busy';
-    const next = (u.seq || 0) + 1, t = Date.now(), json = JSON.stringify({ ...stateOf(u), w: t });
+    for (let n = 0; saving(u) && n < 200; n++) await pause(100);   // another call on this instance is writing
+    if (saving(u) || inHand(u) || stillWorking(u)) return 'busy';
+    const next = (u.seq || 0) + 1, t = Date.now() + Math.random(), json = JSON.stringify({ ...stateOf(u), w: t });
+    tried.push(t);
     const r = await saveVersion(u.ownerId, next, json);
-    if (r === 'saved') { u.seq = next; u.savedJson = json; u.working = u.mine = t; u.holding = true; return 'claimed'; }
+    if (r === 'saved') { u.seq = next; u.savedJson = json; return hold(t); }
     if (r === 'failed') { await pause(250 * (k + 1)); continue; }
     let c;
     try { c = await newestState(u.ownerId, next); } catch { await pause(250 * (k + 1)); continue; }
     if (inHand(u)) return 'busy';
     if (c && !c.keep) applyState(u, c); else u.seq = next;
+    if (tried.includes(u.working)) return hold(u.working);   // it was saved after all, only the answer was lost
     if (stillWorking(u)) return 'busy';
   }
   return 'down';
@@ -194,7 +216,9 @@ const getU = async (nickname, card) => {
     if (!users.has(c.o)) users.set(c.o, { ...freshUser(c.n || nickname), ownerId: c.o });
     const u = users.get(c.o);
     if (c.keep) return u;
-    if (c.q) { if (!inHand(u)) applyState(u, c); return u; }   // the saved state is the truth, whatever this instance remembers, except the job it is doing
+    // The saved state is the truth, unless this instance is doing the job or saving right now, or has
+    // got further while this was being read.
+    if (c.q) { if (!inHand(u) && !saving(u) && !(u.savedJson && u.seq >= c.q)) applyState(u, c); return u; }
     if (c.a) u.agreed = true;
     if (c.t && !u.theme) u.theme = c.t;
     if (c.ar && !u.arTok) { u.arTok = c.ar; const p = readTok(c.ar); if (p) u.arId = p.i; }
@@ -2109,7 +2133,8 @@ function buildServer() {
     };
     const later = async () => { releaseWork(u); await packCard(u); return retryReply(); };
     try {
-      if (p.sg) { releaseWork(u); return done(); }
+      if (p.sd) swap({ ...p, g: p.sd[0], asp: p.sd[1], sg: [p.g, p.asp], sd: undefined });
+      if (p.sg || p.sd) { releaseWork(u); return done(); }
       if (!p.so) {
         if (!sameText(passphrase, SOLID_CODE)) { releaseWork(u); return noEntry(); }   // the model this call came for is gone
         if (p.sq && !again) { releaseWork(u); return say('前に頼んだ分の返事が届かなかったので、もう1体できているかもしれないよ。いま作り直すと2体目になるので、ユーザーに聞いてね。作り直すなら again を true にして呼んでね。半立体のままなら、そのまま publish_ar で公開できるよ。', 'No answer came back last time, so one may already have been made. Making it now may make a second one: ask the user first, then call again with again: true. The semi-3D one can be published with publish_ar.', { solid: false, askBeforeAgain: true }); }
@@ -2121,11 +2146,12 @@ function buildServer() {
         if (ticket !== 'saved') { releaseWork(u); return ticket === 'full' ? say('今日の分の立体は、もう作り終わったよ。明日また作れるよ。半立体のままなら、いま公開できるよ。', 'Today\'s solid models are all used up. Try again tomorrow, or publish the semi-3D one now.', { solid: false, dayIsFull: true }) : later(); }
         // "Being ordered" is saved before the order goes out, so whatever breaks off after this, the next
         // call knows that a model may have been paid for.
-        if (!await save({ sq: 1, tk: undefined })) { keep({ sq: undefined, tk: day }); return later(); }
+        const before = p.sq;   // an earlier order that was never answered stays noted until a model is there
+        if (!await save({ sq: 1, tk: undefined })) { keep({ sq: before, tk: day }); return later(); }
         const tag = `ar-${u.arId}-${t0}`;
-        const so = await startSolid(art, SOLID_KEY, tag).catch((e) => { if (e.refused) keep({ sq: undefined, tk: day }); throw Object.assign(e, { tag }); });   // refused: nothing was made, and the day's ticket is still good
+        const so = await startSolid(art, SOLID_KEY, tag).catch((e) => { if (e.refused) keep({ sq: before, tk: day }); throw Object.assign(e, { tag }); });   // refused: nothing was made, and the day's ticket is still good
         console.log('[AR] solid-started', JSON.stringify({ task: so, tag }));
-        await save({ so, sq: undefined });   // from here on every call goes back to this model
+        await save({ so, sq: before });   // from here on every call goes back to this model
       }
       const modelUrl = await waitSolid(p.so, SOLID_KEY, t0 + 120_000);
       if (!modelUrl) { releaseWork(u); return say('立体はまだ作っている途中だよ。30秒ほど待って、同じ card と合言葉でもう一度 make_solid を呼んでね。続きから待つよ。', 'The solid model is still being made. Wait about 30 seconds and call make_solid again with the same card and passphrase. It goes on from here.', { stillMaking: true }); }
@@ -2134,7 +2160,7 @@ function buildServer() {
       const { glb, aspect } = dressSolid(Buffer.from(await r.arrayBuffer()), { encodePng });
       const url = await storeAsset('glb', glb) || await storeAsset('glb', glb);
       if (!url) throw new Error('the model could not be stored');
-      const { so, ...rest } = p;
+      const { so, sq, ...rest } = p;
       swap({ ...rest, g: url, asp: aspect, sg: [p.g, p.asp] });
       releaseWork(u);
       console.log('[AR] solid-done', JSON.stringify({ nickname: u.nickname, bytes: glb.length, ms: Date.now() - t0 }));
