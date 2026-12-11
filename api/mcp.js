@@ -24,7 +24,7 @@ const HACKARS_API_KEY = process.env['HACKARS_API_KEY'] || '';
 // A solid 3D model instead of the semi-3D one (solid.mjs). The service's terms do not let a product
 // offer its generation to other people without its written permission, so this is for HACK IT's own
 // people: the tool does not exist until both a key and a passphrase (8 characters or more) are set.
-const SOLID_KEY = (process.env.TRIPO_API_KEY || '').replace(/\s+/g, ''), SOLID_CODE = (process.env.SOLID_CODE || '').trim();
+const SOLID_KEY = (process.env.TRIPO_API_KEY || '').replace(/[^\x21-\x7e]/g, ''), SOLID_CODE = (process.env.SOLID_CODE || '').trim();
 const SOLID_DAILY = Number(process.env.SOLID_DAILY || 10);   // models a day, everyone together
 const SOLID_ON = !!(SOLID_KEY && SOLID_CODE.length >= 8 && SOLID_DAILY > 0);
 let spareTicket = '';   // the day of a ticket that was taken for an order that never went out
@@ -2186,7 +2186,8 @@ function buildServer() {
         const day = today();
         if (Date.now() - t0 > 80_000) return end(later);   // too late to hear the answer before this call is cut off
         if (line.n && !line.over && !await book.noNumber(line.n)) return end(later);
-        let ticket = line.over && line.day === day ? 'saved' : '';
+        const kept = line.over && line.day === day;   // the ticket of an order that was turned away. It stays with that order's line
+        let ticket = kept ? 'saved' : '';
         if (!ticket && spareTicket === day) { spareTicket = ''; ticket = 'saved'; }
         ticket ||= await takeTicket({ seen: seenName, take: (name) => saveName(name, '{"solid model":"one"}') }, SECRET, SOLID_DAILY, day);
         console.log('[AR] solid-ticket', JSON.stringify({ ticket }));
@@ -2195,7 +2196,7 @@ function buildServer() {
         // after this, or runs beside it, knows that a model may have been paid for.
         const n = line.n + 1;
         tag = `ar-${u.arId}-${t0}`;
-        if (!await book.begin(n, open, tag)) { spareTicket = day; return end(later); }
+        if (!await book.begin(n, open, tag)) { if (!kept) spareTicket = day; return end(later); }
         line = { n, open };
         if (Date.now() - t0 > 100_000 || today() !== day) { line.over = 1; await note(() => book.ended(n, { over: 1, day })); await noted(); return end(later); }
         try { line.task = await startSolid(art, SOLID_KEY, tag); }

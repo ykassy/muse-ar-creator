@@ -135,7 +135,7 @@ const client = async (path, from = null) => {
 
 // Without a key and a passphrase nothing is different from before.
 assert.ok(!(await (await client('../api/mcp.js?none')).tools()).includes('make_solid'));
-process.env.TRIPO_API_KEY = 'tsk_test';
+process.env.TRIPO_API_KEY = ' tsk_\n\u200btest\r\n';   // as it can come out of a copy and paste
 assert.ok(!(await (await client('../api/mcp.js?keyonly')).tools()).includes('make_solid'), 'a key alone does not open it to everybody');
 process.env.SOLID_CODE = 'short';
 assert.ok(!(await (await client('../api/mcp.js?short')).tools()).includes('make_solid'));
@@ -870,6 +870,27 @@ atWait = async () => (++asked < 3 ? Response.json({ code: 0, data: { status: 'su
 assert.equal((await call('make_solid', { card: c31.card, passphrase })).solid, true);
 atWait = null;
 assert.equal(made.length, count + 1);
+
+// The ticket of an order that was turned away is used once, also when the line after it is overlooked.
+ahead += 86_400_000;
+const four33 = [];
+for (let k = 0; k < 5; k++) four33.push(await compose(`day33-${k}`));
+count = made.length;
+task = { status: 'running' };
+refuse = { status: 429, body: { code: 2000, message: 'too many at once' } };
+assert.equal((await call('make_solid', { card: four33[0].card, passphrase })).solidFailed, true);
+refuse = null;
+assert.equal((await call('make_solid', { card: four33[0].card, passphrase })).stillMaking, true);
+for (let k = 0; k < 3; k++) {
+  let second = 0;   // the line of the second order is there, and is read as "no such line" once the turn is there
+  atRead = async (now) => (now?.startsWith('{"at":') && ++second === 4 ? new Response('{}', { status: 400 }) : null);
+  assert.equal((await call('make_solid', { card: four33[0].card, passphrase })).retryLater, true);
+}
+atRead = null;
+for (const k of [1, 2, 3]) assert.equal((await call('make_solid', { card: four33[k].card, passphrase })).stillMaking, true);
+assert.equal((await call('make_solid', { card: four33[4].card, passphrase })).dayIsFull, true);
+assert.equal(made.length, count + 4);
+ahead += 86_400_000;
 
 // An order the service gave up on, asked about by two calls without the passphrase: no new order.
 const nine = await compose('nine');
